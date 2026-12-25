@@ -33,6 +33,8 @@ pub fn post(hwnd: usize, msg: u32, w: usize) { unsafe { let _ = PostMessageW(Som
 pub fn post_wake(hwnd: *mut c_void) { if !WAKE.swap(true, SeqCst) { post(hwnd as usize, WM_APP_MPV, 0) } }
 pub fn install(app: App) { APP.with(|a| *a.borrow_mut() = Some(app)); }
 /// Acessa o estado; devolve `None` em chamadas reentrantes.
+/// A janela principal foi destruída e tudo já foi liberado.
+pub static ENDED: AtomicBool = AtomicBool::new(false);
 pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
 
 pub fn private_memory() -> usize {
@@ -67,15 +69,20 @@ pub fn create() -> Result<HWND> {
         let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("KPlayerWindow"), w!("KPlayer"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(inst.into()), None)?;
         let set = |attr, v: u32| { let _ = DwmSetWindowAttribute(hwnd, attr, (&raw const v).cast(), 4); };
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
-        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
-        set(DWMWA_BORDER_COLOR, 0x002A2A2A);
-        // Uma linha de moldura mantém a sombra nativa mesmo sem área não-cliente.
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: 1, ..Default::default() });
+        frame(hwnd, true);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let target: IDropTarget = DropTarget.into();
         RegisterDragDrop(hwnd, &target)?;
         Ok(hwnd)
     }
+}
+/// Cantos e sombra nativos, sem a linha de borda do Windows. Em tela cheia, nem cantos nem sombra.
+fn frame(hwnd: HWND, on: bool) {
+    let set = |attr, v: u32| unsafe { let _ = DwmSetWindowAttribute(hwnd, attr, (&raw const v).cast(), 4); };
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, if on { DWMWCP_ROUND } else { DWMWCP_DONOTROUND }.0 as u32);
+    set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    // Uma linha de moldura mantém a sombra nativa mesmo sem área não-cliente.
+    unsafe { let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: on as i32, ..Default::default() }); }
 }
 fn monitor_rects(m: HMONITOR) -> (RECT, RECT) {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -118,6 +125,7 @@ fn run_effects(hwnd: HWND) {
                 Effect::Pip(on) => pip(hwnd, on),
                 Effect::Fit(vw, vh) => fit(hwnd, vw, vh),
                 Effect::Dialog(c) => dialog(hwnd, c),
+                Effect::SaveCopy(p) => save_dialog(hwnd, &p),
                 Effect::SystemMenu => system_menu(hwnd),
             }
         }
@@ -131,9 +139,11 @@ fn fullscreen(hwnd: HWND, on: bool) {
         if on {
             SAVED.with(|s| s.borrow_mut().normal = Some(placement(hwnd)));
             SetWindowLongPtrW(hwnd, GWL_STYLE, ((style & !(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP).0 as isize);
+            frame(hwnd, false);
             let (_, full) = monitor_rects(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
             place(hwnd, None, full, SWP_FRAMECHANGED);
         } else {
+            frame(hwnd, true);
             SetWindowLongPtrW(hwnd, GWL_STYLE, ((style & !WS_POPUP) | WS_OVERLAPPEDWINDOW).0 as isize);
             if let Some(p) = SAVED.with(|s| s.borrow_mut().normal.take()) { let _ = SetWindowPlacement(hwnd, &p); }
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
@@ -165,7 +175,8 @@ fn fit(hwnd: HWND, vw: f64, vh: f64) {
     if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } || with(|a| a.fullscreen || a.pip).unwrap_or(true) { return; }
     let k = with(|a| a.scale as f64).unwrap_or(1.0);
     let (work, _) = monitor_rects(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
-    let grow = (640.0 * k / vw).max(1.0);
+    // Na escala do monitor: em um 4K a 200%, a janela ocupa a mesma fração da tela que em um 1080p a 100%.
+    let grow = (640.0 / vw).max(1.0) * k;
     place(hwnd, None, centered(work, vw * grow, vh * grow, 0.8), SWP_NOACTIVATE);
 }
 fn system_menu(hwnd: HWND) {
@@ -200,12 +211,54 @@ fn dialog(hwnd: HWND, c: Cmd) {
     if let Ok(v) = run() { with(|a| a.open_paths(v, c == Cmd::AddFiles)); }
 }
 
+/// "Salvar como" do corte. Começa na pasta do vídeo e depois lembra a última escolhida.
+fn save_dialog(hwnd: HWND, suggested: &std::path::Path) {
+    let name = HSTRING::from(files::name(suggested));
+    let dir = HSTRING::from(suggested.parent().unwrap_or(suggested).as_os_str());
+    let run = || -> Result<PathBuf> {
+        unsafe {
+            let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            // Identidade própria: a pasta lembrada não se mistura com a de "Abrir vídeo".
+            d.SetClientGuid(&windows::core::GUID::from_u128(0x5b0c0a53_7d0e_4c1b_9a35_2f6e1d8b7c40))?;
+            d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES)?;
+            d.SetTitle(w!("Salvar cópia"))?;
+            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Vídeo MP4"), pszSpec: w!("*.mp4") }])?;
+            d.SetDefaultExtension(w!("mp4"))?;
+            d.SetFileName(&name)?;
+            if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&dir, None) { d.SetDefaultFolder(&i)?; }
+            d.Show(Some(hwnd))?;
+            let s = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let p = PathBuf::from(s.to_string().unwrap_or_default());
+            CoTaskMemFree(Some(s.0.cast()));
+            Ok(p)
+        }
+    };
+    match run() {
+        Ok(p) => { with(|a| a.trim_export(p)); }
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {}
+        Err(e) => { with(|a| { a.log(&format!("salvar como: {e}")); a.toast("Não foi possível abrir a janela de salvar") }); }
+    }
+}
+
 /// Desenha se houver algo pendente. Usado pelo laço principal e pelos laços modais do Windows.
 pub fn redraw_if_needed() -> bool {
     with(|a| {
         if unsafe { IsIconic(a.hwnd) }.as_bool() { return false; }
         if a.dirty || a.animating() { a.draw(); if a.animating() { a.dirty = true; } true } else { false }
     }).unwrap_or(false)
+}
+
+impl App {
+    /// Mão no que é clicável, seta dupla nas alças de corte e seta no resto.
+    pub fn cursor_at(&self, x: f32, y: f32) -> PCWSTR {
+        match self.hit(x, y) {
+            None | Some(Hit::Title | Hit::Bar | Hit::MenuPanel(_) | Hit::ListPanel) => IDC_ARROW,
+            Some(Hit::TrimStart | Hit::TrimEnd) => IDC_SIZEWE,
+            Some(Hit::TrimSave) if !self.trim_changed() => IDC_ARROW,
+            Some(Hit::MenuValue(k)) if !self.menu.get(menu_slot(k).0).is_some_and(|m| matches!(m.rows.get(menu_slot(k).1), Some(crate::menu::Row::Step { param, .. }) if App::param_editable(*param))) => IDC_ARROW,
+            Some(_) => IDC_HAND,
+        }
+    }
 }
 
 fn frame_thickness(hwnd: HWND) -> (i32, i32) {
@@ -248,7 +301,7 @@ fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
         }
         match hit {
             Some(Hit::Max) if !a.fullscreen => HTMAXBUTTON,
-            None | Some(Hit::Title) if y < 48.0 && !a.fullscreen && !a.pip && a.menu.is_none() => HTCAPTION,
+            None | Some(Hit::Title) if y < 48.0 && !a.fullscreen && !a.pip && a.menu.is_empty() => HTCAPTION,
             _ => HTCLIENT,
         }
     }).unwrap_or(HTCLIENT)
@@ -335,6 +388,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 if let Some(e) = &a.engine { e.video.set_visible(true); e.video.resize(size); }
                 let scale = a.scale;
                 if let Some(Err(e)) = a.painter.as_mut().map(|p| p.resize(size, scale)) { a.log(&format!("redimensionar: {e}")); }
+                a.schedule_upscale();
                 a.draw();
             });
             DONE
@@ -353,9 +407,14 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_SETTINGCHANGE => { with(|a| a.motion = !reduced_motion()); None }
         WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => { SAVED.with(|s| s.borrow_mut().in_modal = true); None }
         WM_EXITSIZEMOVE | WM_EXITMENULOOP => { SAVED.with(|s| s.borrow_mut().in_modal = false); with(|a| a.drag = Drag::None); None }
-        WM_SETCURSOR if matches!((lp.0 & 0xffff) as u32, HTCLIENT | HTCAPTION) => {
-            let hidden = with(|a| a.cursor_hidden).unwrap_or(false);
-            unsafe { SetCursor(if hidden { None } else { LoadCursorW(None, IDC_ARROW).ok() }); }
+        WM_SETCURSOR if matches!((lp.0 & 0xffff) as u32, HTCLIENT | HTCAPTION | HTMAXBUTTON) => {
+            // Esta mensagem chega antes do movimento: o alvo é calculado agora, não lido de `hot`.
+            let shape = with(|a| {
+                let mut o = POINT::default();
+                unsafe { let _ = GetCursorPos(&mut o); let _ = ScreenToClient(hwnd, &mut o); }
+                (!a.cursor_hidden).then(|| a.cursor_at(o.x as f32 / a.scale, o.y as f32 / a.scale))
+            }).unwrap_or(Some(IDC_ARROW));
+            unsafe { SetCursor(shape.and_then(|c| LoadCursorW(None, c).ok())); }
             Some(LRESULT(1))
         }
         WM_MOUSEMOVE => { track_leave(hwnd, false); with(|a| { let (x, y) = client(a); a.mouse_move(x, y) }); DONE }
@@ -373,7 +432,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_LBUTTONUP => { with(|a| { let (x, y) = client(a); a.mouse_up(x, y) }); DONE }
         WM_LBUTTONDBLCLK => { with(|a| { let (x, y) = client(a); a.double_click(x, y) }); DONE }
         WM_RBUTTONUP => { with(|a| { let (x, y) = client(a); a.right_click(x, y) }); DONE }
-        WM_CAPTURECHANGED => { with(|a| if a.drag != Drag::None { a.drag = Drag::None; a.dirty = true }); DONE }
+        WM_CAPTURECHANGED => { with(|a| if a.drag != Drag::None { a.drag = Drag::None; a.scrub_end(None); a.dirty = true }); DONE }
         WM_MOUSEWHEEL => {
             with(|a| { let (x, y) = nc_point(hwnd, lp, a.scale); a.wheel(x, y, (wp.0 >> 16) as u16 as i16 as f32 / 120.0) });
             DONE
@@ -382,13 +441,15 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_CHAR => { if let Some(c) = char::from_u32(wp.0 as u32) { with(|a| a.char(c)); } DONE }
         WM_TIMER => { with(|a| a.on_timer(wp.0)); DONE }
         WM_APP_MPV => { WAKE.store(false, SeqCst); with(|a| a.drain_events()); DONE }
-        WM_APP_REDRAW => { with(|a| a.dirty = true); DONE }
+        WM_APP_REDRAW => { with(|a| { a.dirty = true; a.export_poll() }); DONE }
+        WM_CLOSE if with(|a| a.hold_close()).unwrap_or(false) => DONE,
         WM_APP_LOST => { recover(hwnd); DONE }
         WM_QUERYENDSESSION => { with(|a| { a.save_position(); a.save_settings() }); Some(LRESULT(1)) }
         WM_DESTROY => {
             unsafe { let _ = RevokeDragDrop(hwnd); }
             let app = APP.with(|a| a.borrow_mut().take());
             if let Some(mut a) = app { a.shutdown(); }
+            ENDED.store(true, SeqCst);
             unsafe { PostQuitMessage(0) };
             DONE
         }

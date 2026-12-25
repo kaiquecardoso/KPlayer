@@ -6,6 +6,11 @@ pub fn time(seconds: f64) -> String {
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
+/// Tempo com décimos: `0:12,4`.
+pub fn precise(seconds: f64) -> String {
+    let d = if seconds.is_finite() { (seconds.max(0.0) * 10.0).round() as u64 } else { 0 };
+    format!("{},{}", time((d / 10) as f64), d % 10)
+}
 /// Segundos com sinal e vírgula decimal: `+0,300 s`.
 pub fn delay(seconds: f64) -> String {
     let ms = (seconds * 1000.0).round() as i64;
@@ -36,6 +41,12 @@ pub fn speed(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tenths() {
+        assert_eq!(precise(12.44), "0:12,4");
+        assert_eq!(precise(59.96), "1:00,0");
+        assert_eq!(precise(3723.5), "1:02:03,5");
+    }
     #[test]
     fn times() {
         assert_eq!(time(63.9), "1:03");

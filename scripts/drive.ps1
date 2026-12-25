@@ -1,5 +1,5 @@
 # Dirige o KPlayer para testes: abre com dados isolados, envia entradas por mensagem e captura a janela.
-# Passos: key:<VK hex> | click:x,y | rclick:x,y | move:x,y | wheel:n,x,y | char:c | down:x,y | up:x,y | size:w,h | wait:ms | shot:nome | stat | cmd:max
+# Passos: key:<VK hex> | click:x,y | rclick:x,y | move:x,y | wheel:n,x,y | char:c | down:x,y | up:x,y | size:w,h | wait:ms | shot:nome | stat | at:x,y,w,h (pixels) | max | save:caminho (vazio aceita o sugerido, ! cancela) | yes
 param([string[]]$Steps, [string[]]$Files = @(), [string]$Out = "$env:TEMP\kplayer-test", [switch]$Keep, [string]$Exe = "$PSScriptRoot\..\target\release\KPlayer.exe")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -13,6 +13,19 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr a,int x,int y,int w,int hh,uint f);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  delegate bool E(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(E e, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, E e, IntPtr l);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, string l);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+  static string C(IntPtr h){ var s=new System.Text.StringBuilder(64); GetClassName(h,s,64); return s.ToString(); }
+  // Janela de dialogo mais recente do processo.
+  public static IntPtr Dialog(uint pid){ var r=IntPtr.Zero; EnumWindows((h,l)=>{ uint p; GetWindowThreadProcessId(h,out p); if(p==pid&&IsWindowVisible(h)&&C(h)=="#32770"){ r=h; return false; } return true; },IntPtr.Zero); return r; }
+  // 1001: campo do nome do arquivo.
+  public static IntPtr Edit(IntPtr d){ var r=IntPtr.Zero; EnumChildWindows(d,(h,l)=>{ if(C(h)=="Edit"&&GetDlgCtrlID(h)==1001){ r=h; return false; } return true; },IntPtr.Zero); return r; }
   public static void Shot(IntPtr h,string p){ R r; GetClientRect(h,out r); using(var b=new Bitmap(r.Rt,r.B)){ using(var g=Graphics.FromImage(b)){ var dc=g.GetHdc(); PrintWindow(h,dc,3); g.ReleaseHdc(dc);} b.Save(p);} }
 }
 '@
@@ -39,7 +52,21 @@ foreach ($s in $Steps) {
     'wheel'  { [void][W]::PostMessage($h, 0x20A, [IntPtr]([int]$v[0] * 120 -shl 16), [IntPtr]0) }
     'rclick' { [void][W]::PostMessage($h, 0x205, [IntPtr]0, (L $v[0] $v[1])) }
     'size'   { [void][W]::SetWindowPos($h, [IntPtr]0, 60, 60, [int]([int]$v[0] * $k), [int]([int]$v[1] * $k), 0x14) }
+    'at'     { [void][W]::SetWindowPos($h, [IntPtr]0, [int]$v[0], [int]$v[1], [int]$v[2], [int]$v[3], 0x14) }
     'max'    { [void][W]::PostMessage($h, 0x112, [IntPtr]0xF030, [IntPtr]0) }
+    'save'   {
+      $d = [IntPtr]::Zero; for ($i = 0; $i -lt 50 -and $d -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 100; $d = [W]::Dialog($p.Id) }
+      if ($d -eq [IntPtr]::Zero) { 'SEM JANELA DE SALVAR'; break }
+      Start-Sleep -Milliseconds 700
+      if ($a -and $a -ne '!') {
+        # O Windows so aceita o nome se ele chegar como digitacao.
+        $e = [W]::Edit($d); [void][W]::PostMessage($e, 0xB1, [IntPtr]0, [IntPtr]-1)
+        foreach ($ch in $a.ToCharArray()) { [void][W]::PostMessage($e, 0x102, [IntPtr][int]$ch, [IntPtr]1) }; Start-Sleep -Milliseconds 500
+      }
+      [void][W]::PostMessage($d, 0x111, [IntPtr]$(if ($a -eq '!') { 2 } else { 1 }), [IntPtr]0); Start-Sleep -Milliseconds 400
+    }
+    'yes'    { [void][W]::PostMessage([W]::Dialog($p.Id), 0x466, [IntPtr]6, [IntPtr]0) }
+    'dshot'  { [W]::Shot([W]::Dialog($p.Id), "$Out\$a.png") }
     'wait'   { Start-Sleep -Milliseconds ([int]$a) }
     'shot'   { [W]::Shot($h, "$Out\$a.png") }
     'stat'   {

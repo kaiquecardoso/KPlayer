@@ -2,6 +2,8 @@
 //!
 //! O vídeo e a interface vivem em swapchains separadas: o DWM faz a composição, então
 //! redesenhar um botão nunca redesenha o vídeo, e com a interface oculta só o vídeo existe.
+//! O desfoque atrás dos painéis é uma segunda visão da mesma swapchain de vídeo, recortada e
+//! desfocada pelo DWM: nenhum quadro é copiado e o efeito some junto com os painéis.
 use crate::icons::Icon;
 use kplayer_core::svgpath::{self, Seg};
 use std::collections::HashMap;
@@ -20,7 +22,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows_numerics::{Matrix3x2, Vector2};
 
-pub struct Gpu { pub device: ID3D11Device, pub factory: IDXGIFactory2, lock: Mutex<()> }
+pub struct Gpu { pub device: ID3D11Device, pub factory: IDXGIFactory2, pub rtx: bool, lock: Mutex<()> }
 // SAFETY: o dispositivo D3D11 é free-threaded; o contexto imediato só é usado sob `lock`.
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
@@ -28,6 +30,8 @@ impl Gpu {
     pub fn new() -> Result<Self> {
         let create = |driver, flags| unsafe {
             let mut d = None;
+            // Sem as threads auxiliares do driver: o trabalho por quadro é pequeno e elas custam memória.
+            let flags = flags | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             D3D11CreateDevice(None, driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d), None, None).map(|_| d.unwrap())
         };
         let device: ID3D11Device = create(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
@@ -35,8 +39,10 @@ impl Gpu {
             .or_else(|_| create(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
         unsafe {
             let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
-            let factory = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-            Ok(Self { device, factory, lock: Mutex::new(()) })
+            let adapter = device.cast::<IDXGIDevice>()?.GetAdapter()?;
+            let factory = adapter.GetParent()?;
+            let rtx = adapter.GetDesc().is_ok_and(|d| d.VendorId == 0x10DE && String::from_utf16_lossy(&d.Description).contains("RTX"));
+            Ok(Self { device, factory, rtx, lock: Mutex::new(()) })
         }
     }
     pub fn lock(&self) -> MutexGuard<'_, ()> { self.lock.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -112,12 +118,71 @@ pub enum Align { Left, Center, Right }
 /// Imagem BGRX vinda da CPU (miniaturas).
 pub struct Pixels { pub w: u32, pub h: u32, pub data: Vec<u8> }
 
+/// Região com o vídeo desfocado ao fundo.
+#[derive(Clone, Copy, PartialEq)]
+struct Glass { r: Rect, radius: f32, alpha: f32 }
+/// Desvio-padrão do desfoque, em pontos.
+const BLUR: f32 = 22.0;
+/// `shape` arredonda e dá a opacidade, `blur` desfoca e `source` limita o vídeo à vizinhança do painel.
+struct GlassVisual { shape: IDCompositionVisual3, rounded: IDCompositionRectangleClip, effect: IDCompositionGaussianBlurEffect, _blur: IDCompositionVisual2, source: IDCompositionVisual2 }
+impl GlassVisual {
+    fn new(dcomp: &IDCompositionDesktopDevice, parent: &IDCompositionVisual2) -> Result<Self> {
+        unsafe {
+            let shape: IDCompositionVisual3 = dcomp.CreateVisual()?.cast()?;
+            let (blur, source) = (dcomp.CreateVisual()?, dcomp.CreateVisual()?);
+            let effect = dcomp.cast::<IDCompositionDevice3>()?.CreateGaussianBlurEffect()?;
+            // Repete a borda em vez de clarear os cantos da janela.
+            effect.SetBorderMode(D2D1_BORDER_MODE_HARD)?;
+            blur.SetEffect(&effect)?;
+            blur.AddVisual(&source, false, None)?;
+            let rounded = dcomp.CreateRectangleClip()?;
+            shape.SetClip(&rounded)?;
+            shape.AddVisual(&blur, false, None)?;
+            parent.AddVisual(&shape, false, None)?;
+            Ok(Self { shape, rounded, effect, _blur: blur, source })
+        }
+    }
+    fn show(&self, video: &IDXGISwapChain3, g: Glass, scale: f32, size: (u32, u32)) -> Result<()> {
+        let k = |r: Rect| D2D_RECT_F { left: r.x * scale, top: r.y * scale, right: r.right() * scale, bottom: r.bottom() * scale };
+        let (q, near, radius) = (k(g.r), k(g.r.inset(-3.0 * BLUR)), g.radius * scale);
+        let near = D2D_RECT_F { left: near.left.max(0.0), top: near.top.max(0.0), right: near.right.min(size.0 as f32), bottom: near.bottom.min(size.1 as f32) };
+        let c = &self.rounded;
+        unsafe {
+            c.SetLeft2(q.left)?;
+            c.SetTop2(q.top)?;
+            c.SetRight2(q.right)?;
+            c.SetBottom2(q.bottom)?;
+            c.SetTopLeftRadiusX2(radius)?;
+            c.SetTopLeftRadiusY2(radius)?;
+            c.SetTopRightRadiusX2(radius)?;
+            c.SetTopRightRadiusY2(radius)?;
+            c.SetBottomLeftRadiusX2(radius)?;
+            c.SetBottomLeftRadiusY2(radius)?;
+            c.SetBottomRightRadiusX2(radius)?;
+            c.SetBottomRightRadiusY2(radius)?;
+            self.effect.SetStandardDeviation2(BLUR * scale)?;
+            self.shape.SetOpacity2(g.alpha)?;
+            self.source.SetClip2(&near)?;
+            self.source.SetContent(video)
+        }
+    }
+}
+
 pub struct Painter {
     gpu: std::sync::Arc<Gpu>,
-    dcomp: IDCompositionDevice,
+    dcomp: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
-    video_visual: IDCompositionVisual,
-    ui_visual: IDCompositionVisual,
+    video_visual: IDCompositionVisual2,
+    ui_visual: IDCompositionVisual2,
+    video: Option<IDXGISwapChain3>,
+    glass_layer: IDCompositionVisual2,
+    glass_visuals: Vec<GlassVisual>,
+    /// Regiões pedidas neste quadro e as que já estão na tela.
+    glass: std::cell::RefCell<Vec<Glass>>,
+    glass_shown: Vec<Glass>,
+    /// Falso sem vídeo ou se o desfoque falhar: os painéis ficam quase opacos.
+    pub blur: bool,
+    blur_failed: bool,
     swap: IDXGISwapChain3,
     waitable: HANDLE,
     factory: ID2D1Factory1,
@@ -131,7 +196,8 @@ pub struct Painter {
     formats: HashMap<(u32, Weight, Align), IDWriteTextFormat>,
     tabular: IDWriteTypography,
     icons: HashMap<Icon, ID2D1PathGeometry>,
-    image: Option<(u64, ID2D1Bitmap)>,
+    /// Texturas das miniaturas mais recentes.
+    images: Vec<(u64, ID2D1Bitmap)>,
     pub alpha: f32,
     pub size: (u32, u32),
     pub scale: f32,
@@ -141,11 +207,12 @@ impl Painter {
     pub fn new(gpu: std::sync::Arc<Gpu>, hwnd: HWND, size: (u32, u32), scale: f32) -> Result<Self> {
         unsafe {
             let dxgi: IDXGIDevice = gpu.device.cast()?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let dcomp: IDCompositionDesktopDevice = DCompositionCreateDevice3(&dxgi)?;
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let (root, video_visual, ui_visual) = (dcomp.CreateVisual()?, dcomp.CreateVisual()?, dcomp.CreateVisual()?);
+            let (root, video_visual, glass_layer, ui_visual) = (dcomp.CreateVisual()?, dcomp.CreateVisual()?, dcomp.CreateVisual()?, dcomp.CreateVisual()?);
             root.AddVisual(&video_visual, false, None)?;
-            root.AddVisual(&ui_visual, true, &video_visual)?;
+            root.AddVisual(&glass_layer, true, &video_visual)?;
+            root.AddVisual(&ui_visual, true, &glass_layer)?;
             target.SetRoot(&root)?;
             let swap = gpu.swapchain(size.0, size.1, true)?;
             let waitable = swap.GetFrameLatencyWaitableObject();
@@ -166,13 +233,14 @@ impl Painter {
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
             Ok(Self {
-                gpu, dcomp, _target: target, video_visual, ui_visual, swap, waitable, factory, dc, bound: false, attached: false, brush, round, dwrite,
+                gpu, dcomp, _target: target, video_visual, ui_visual, video: None, glass_layer, glass_visuals: vec![], glass: Default::default(), glass_shown: vec![], blur: false, blur_failed: false, swap, waitable, factory, dc, bound: false, attached: false, brush, round, dwrite,
                 family: if found.as_bool() { variable } else { w!("Segoe UI") }, formats: HashMap::new(), tabular, icons: HashMap::new(),
-                image: None, alpha: 1.0, size, scale,
+                images: vec![], alpha: 1.0, size, scale,
             })
         }
     }
-    pub fn set_video(&self, swap: Option<&IDXGISwapChain3>) {
+    pub fn set_video(&mut self, swap: Option<&IDXGISwapChain3>) {
+        self.video = swap.cloned();
         unsafe {
             let _ = match swap { Some(s) => self.video_visual.SetContent(s), None => self.video_visual.SetContent(None) };
             let _ = self.dcomp.Commit();
@@ -180,6 +248,8 @@ impl Painter {
     }
     pub fn resize(&mut self, size: (u32, u32), scale: f32) -> Result<()> {
         self.scale = scale;
+        // Tamanho ou escala novos: todas as regiões são refeitas no próximo quadro.
+        self.glass_shown = vec![Glass { r: Rect::default(), radius: 0.0, alpha: -1.0 }];
         if size == self.size { return Ok(()); }
         self.size = size;
         let _g = self.gpu.lock();
@@ -195,12 +265,30 @@ impl Painter {
             self.attached = false;
             unsafe {
                 let _ = self.ui_visual.SetContent(None);
+                self.glass.get_mut().clear();
+                let _ = self.sync_glass();
                 let _ = self.dcomp.Commit();
             }
         }
     }
+    /// Leva à composição as regiões do quadro atual. Devolve se algo mudou.
+    fn sync_glass(&mut self) -> Result<bool> {
+        let want = self.glass.take();
+        if want == self.glass_shown { return Ok(false); }
+        if let Some(video) = &self.video {
+            for (i, g) in want.iter().enumerate() {
+                if i == self.glass_visuals.len() { self.glass_visuals.push(GlassVisual::new(&self.dcomp, &self.glass_layer)?); }
+                if self.glass_shown.get(i) != Some(g) { self.glass_visuals[i].show(video, *g, self.scale, self.size)?; }
+            }
+        }
+        for v in self.glass_visuals.iter().skip(want.len()) { unsafe { v.source.SetContent(None)? } }
+        self.glass_shown = want;
+        Ok(true)
+    }
     /// Desenha um quadro completo da interface.
-    pub fn frame(&mut self, f: impl FnOnce(&mut Self)) -> Result<()> {
+    pub fn frame(&mut self, video: bool, f: impl FnOnce(&mut Self)) -> Result<()> {
+        self.blur = video && self.video.is_some() && !self.blur_failed;
+        self.glass.get_mut().clear();
         unsafe {
             // Espera a vez fora do bloqueio, para não atrasar a thread de vídeo.
             WaitForSingleObject(self.waitable, 30);
@@ -224,13 +312,18 @@ impl Painter {
             self.dc.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
         }
+        // Sem o efeito, a interface continua: o próximo quadro usa painéis quase opacos.
+        let mut changed = self.sync_glass().unwrap_or_else(|_| {
+            self.blur_failed = true;
+            unsafe { let _ = self.glass_layer.RemoveAllVisuals(); }
+            true
+        });
         if !self.attached {
             self.attached = true;
-            unsafe {
-                self.ui_visual.SetContent(&self.swap)?;
-                self.dcomp.Commit()?;
-            }
+            unsafe { self.ui_visual.SetContent(&self.swap)?; }
+            changed = true;
         }
+        if changed { unsafe { self.dcomp.Commit()? } }
         Ok(())
     }
     fn ink(&self, c: Color) -> &ID2D1SolidColorBrush {
@@ -253,8 +346,18 @@ impl Painter {
             let d = i as f32 * 2.0;
             self.fill(Rect::new(r.x - d, r.y - d + 2.0, r.w + 2.0 * d, r.h + 2.0 * d), radius + d, Color(0.0, 0.0, 0.0, 0.045));
         }
-        self.fill(r, radius, c);
+        self.glass(r, radius, c);
         self.stroke(r, radius, Color::white(0.10), 1.0);
+    }
+    /// Fundo translúcido `c` sobre o vídeo desfocado. Substitui o que houver embaixo na interface.
+    pub fn glass(&self, r: Rect, radius: f32, c: Color) {
+        if !self.blur { return self.fill(r, radius, Color(c.0, c.1, c.2, 0.96)); }
+        self.glass.borrow_mut().push(Glass { r, radius, alpha: self.alpha });
+        unsafe {
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.fill(r, radius, c);
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        }
     }
     /// Degradê vertical preto, do topo (`a0`) à base (`a1`).
     pub fn shade(&self, r: Rect, a0: f32, a1: f32) {
@@ -347,17 +450,19 @@ impl Painter {
     }
     /// `id` identifica o conteúdo, para enviar a textura à GPU uma única vez.
     pub fn image(&mut self, id: u64, p: &Pixels, r: Rect) {
-        if self.image.as_ref().map(|i| i.0) != Some(id) {
+        if !self.images.iter().any(|i| i.0 == id) {
             let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 };
-            self.image = unsafe {
+            let new = unsafe {
                 self.dc.cast::<ID2D1RenderTarget>().and_then(|t| t.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr().cast()), p.w * 4, &props))
-            }.ok().map(|b| (id, b));
+            };
+            if self.images.len() >= 24 { self.images.remove(0); }
+            if let Ok(b) = new { self.images.push((id, b)); }
         }
-        if let Some((_, b)) = &self.image {
+        if let Some((_, b)) = self.images.iter().find(|i| i.0 == id) {
             unsafe { self.dc.cast::<ID2D1RenderTarget>().unwrap().DrawBitmap(b, Some(&r.d2d()), self.alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
         }
     }
-    pub fn drop_image(&mut self) { self.image = None; }
+    pub fn drop_images(&mut self) { self.images.clear(); }
 }
 impl Drop for Painter {
     fn drop(&mut self) {

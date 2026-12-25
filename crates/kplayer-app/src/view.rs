@@ -1,16 +1,19 @@
 //! Desenho da interface e registro das áreas clicáveis.
-use crate::app::{Anim, App, Drag, Hit};
+use crate::app::{menu_key_of, Anim, App, Drag, Hit, Menu, MENU_W};
 use crate::gfx::{Align, Color, Painter, Rect, Weight};
 use crate::icons::Icon;
 use crate::menu::{Act, Row};
 use kplayer_core::format;
 
 const TEXT: Color = Color::hex(0xF5F5F7);
-const DIM: Color = Color::hex(0xA1A1A6);
-const OFF: Color = Color::hex(0x636366);
-const FLOAT: Color = Color(22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0, 0.82);
-const MENU: Color = Color(24.0 / 255.0, 24.0 / 255.0, 26.0 / 255.0, 0.96);
+const DIM: Color = Color::hex(0xCECED3);
+const OFF: Color = Color::hex(0xA8A8AE);
+const FLOAT: Color = Color(22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0, 0.66);
+const MENU: Color = Color(24.0 / 255.0, 24.0 / 255.0, 26.0 / 255.0, 0.72);
+const LIST: Color = Color(16.0 / 255.0, 16.0 / 255.0, 16.0 / 255.0, 0.72);
 const ACCENT: Color = Color::hex(0x0A84FF);
+/// Seleção de corte.
+const CUT: Color = Color::hex(0xFFD60A);
 const LIST_W: f32 = 320.0;
 const LIST_ROW: f32 = 36.0;
 const LIST_TOP: f32 = 92.0;
@@ -25,12 +28,12 @@ impl App {
         self.lift_subtitles();
         let Some(mut p) = self.painter.take() else { return };
         self.hits.clear();
-        let video = self.media.as_ref().is_some_and(|m| m.size.0 > 0.0);
+        let video = self.media.as_ref().is_some_and(|m| m.has_image());
         let c = self.controls.get();
-        let nothing = video && c <= 0.0 && self.toast_anim.get() <= 0.0 && self.menu.is_none() && self.list_open.get() <= 0.0 && self.stats.is_none() && self.drop_hover.get() <= 0.0;
+        let nothing = video && c <= 0.0 && self.toast_anim.get() <= 0.0 && self.menu.is_empty() && self.list_open.get() <= 0.0 && self.stats.is_none() && self.drop_hover.get() <= 0.0;
         if nothing {
             p.hide();
-        } else if let Err(e) = p.frame(|p| self.paint(p, video, c)) {
+        } else if let Err(e) = p.frame(video, |p| self.paint(p, video, c)) {
             self.log(&format!("interface: {e}"));
             if unsafe { self.gpu.device.GetDeviceRemovedReason() }.is_err() { crate::window::post(self.hwnd.0 as usize, crate::window::WM_APP_LOST, 0) }
         }
@@ -47,7 +50,13 @@ impl App {
     }
     fn paint(&mut self, p: &mut Painter, video: bool, c: f32) {
         let (w, h) = (self.width(), self.height());
-        if !video { p.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::hex(0)); }
+        if !video {
+            p.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::hex(0));
+            if self.media.as_ref().is_some_and(|m| m.sound_only) {
+                let s = (h * 0.16).clamp(36.0, 72.0);
+                p.icon(Icon::Audio, Rect::new((w - s) / 2.0, h * 0.42 - s / 2.0, s, s), s, Color::white(0.32));
+            }
+        }
         if self.pip {
             self.paint_pip(p, w, h, c);
         } else {
@@ -56,7 +65,8 @@ impl App {
             if c > 0.0 {
                 p.alpha = c;
                 if video { p.shade(Rect::new(0.0, 0.0, w, 84.0), 0.42, 0.0); }
-                if self.media.is_some() { self.paint_bar(p, w); }
+                if self.trim.is_some() { self.paint_trim(p, w); } else if self.media.is_some() { self.paint_bar(p, w); }
+                if self.export.is_some() { self.paint_export(p); }
                 p.alpha = 1.0;
             }
             if self.stats.is_some() { self.paint_stats(p); }
@@ -70,7 +80,7 @@ impl App {
             }
         }
         self.paint_toast(p, w);
-        if self.menu.is_some() { self.paint_menu(p, w, h); }
+        if !self.menu.is_empty() { self.paint_menu(p, w, h); }
         self.paint_tip(p, w, h);
         let d = self.drop_hover.get();
         if d > 0.0 {
@@ -137,13 +147,94 @@ impl App {
             self.hits.push((r, Hit::RecentButton));
         }
     }
-    fn paint_bar(&mut self, p: &mut Painter, w: f32) {
+    fn bar_panel(&mut self, p: &mut Painter, w: f32) -> Rect {
         let list = LIST_W * self.list_open.get();
         let area = if w - list > 420.0 { w - list } else { w };
         let bw = (area - 32.0).min(760.0);
         let bar = Rect::new(((area - bw) / 2.0).round(), self.bar_top(), bw, 92.0);
         p.panel(bar, 20.0, FLOAT);
         self.hits.push((bar, Hit::Bar));
+        bar
+    }
+    /// Barra de corte: faixa de quadros com alças nas pontas do trecho.
+    fn paint_trim(&mut self, p: &mut Painter, w: f32) {
+        const GRIP: f32 = 14.0;
+        let bar = self.bar_panel(p, w);
+        let (Some(t), Some(m)) = (self.trim, &self.media) else { return };
+        let (dur, pos, aspect, playing) = (m.duration.max(0.001), m.pos, (m.size.0 / m.size.1.max(1.0)) as f32, m.playing());
+        let line = Rect::new(bar.x + 14.0 + GRIP, bar.y + 10.0, bar.w - 2.0 * (14.0 + GRIP), 36.0);
+        let at = |t: f64| line.x + (t / dur).clamp(0.0, 1.0) as f32 * line.w;
+
+        p.fill(line, 0.0, Color::white(0.10));
+        let n = (line.w / (line.h * aspect.clamp(0.4, 2.4))).round().clamp(1.0, 24.0) as usize;
+        let slot = line.w / n as f32;
+        let mut waiting = false;
+        for i in 0..n {
+            // Uma miniatura por vez: a próxima é pedida quando esta chega.
+            if waiting { break; }
+            let second = ((i as f64 + 0.5) / n as f64 * dur) as i64;
+            let Some((id, img)) = self.frame_at(second) else { waiting = true; continue };
+            let r = Rect::new(line.x + i as f32 * slot, line.y, slot, line.h);
+            // Preenche o espaço sem distorcer.
+            let k = (r.w / img.w as f32).max(r.h / img.h as f32);
+            let (iw, ih) = (img.w as f32 * k, img.h as f32 * k);
+            p.push_clip(r);
+            p.image(id, &img, Rect::new(r.cx() - iw / 2.0, r.cy() - ih / 2.0, iw, ih));
+            p.pop_clip();
+        }
+        let (a, b) = (at(t.a), at(t.b));
+        for (x0, x1) in [(line.x, a), (b, line.right())] { if x1 > x0 { p.fill(Rect::new(x0, line.y, x1 - x0, line.h), 0.0, Color(0.0, 0.0, 0.0, 0.62)); } }
+
+        let changed = self.trim_changed();
+        let color = if changed { CUT } else { Color::hex(0xE5E5EA) };
+        for y in [line.y - 2.0, line.bottom() - 1.0] { p.fill(Rect::new(a - 1.0, y, b - a + 2.0, 3.0), 0.0, color); }
+        self.hits.push((line, Hit::Timeline));
+        for (hit, x, icon) in [(Hit::TrimStart, a - GRIP, Icon::ChevronLeft), (Hit::TrimEnd, b, Icon::ChevronRight)] {
+            let r = Rect::new(x, line.y - 2.0, GRIP, line.h + 4.0);
+            // Só o lado de fora é arredondado.
+            p.push_clip(r);
+            p.fill(Rect::new(if hit == Hit::TrimStart { r.x } else { r.x - GRIP }, r.y, 2.0 * GRIP, r.h), 6.0, color);
+            p.pop_clip();
+            p.icon(icon, r, 13.0 + self.glow(hit), Color::hex(0x161618));
+            self.hits.push((Rect::new(if hit == Hit::TrimStart { r.x - 6.0 } else { r.x }, r.y - 4.0, GRIP + 6.0, r.h + 8.0), hit));
+        }
+        if !matches!(self.drag, Drag::Trim(_)) { p.fill(Rect::new(at(pos.clamp(t.a, t.b)) - 1.5, line.y - 4.0, 3.0, line.h + 8.0), 1.5, Color::white(1.0)); }
+
+        let y = bar.y + 54.0;
+        let r = Rect::new(bar.x + 14.0, y, p.measure("Cancelar", 13.0, Weight::Medium) + 24.0, 30.0);
+        let g = self.glow(Hit::TrimCancel);
+        p.fill(r, 8.0, Color::white(if self.pressed == Some(Hit::TrimCancel) { 0.20 } else { 0.08 + 0.06 * g }));
+        p.text("Cancelar", r, 13.0, Weight::Medium, Align::Center, TEXT);
+        self.hits.push((r, Hit::TrimCancel));
+        let sw = p.measure("Salvar cópia…", 13.0, Weight::Semibold) + 24.0;
+        let r = Rect::new(bar.right() - 14.0 - sw, y, sw, 30.0);
+        let g = self.glow(Hit::TrimSave);
+        p.fill(r, 8.0, if changed { CUT.alpha(if self.pressed == Some(Hit::TrimSave) { 0.75 } else { 0.90 + 0.10 * g }) } else { Color::white(0.08) });
+        p.text("Salvar cópia…", r, 13.0, Weight::Semibold, Align::Center, if changed { Color::hex(0x161618) } else { OFF });
+        self.hits.push((r, Hit::TrimSave));
+        self.button(p, Hit::Play, Rect::new(bar.cx() - 16.0, y - 1.0, 32.0, 32.0), if playing { Icon::Pause } else { Icon::Play }, 18.0, TEXT);
+
+        let label = self.trim_label();
+        let lw = p.measure(&label, 12.0, Weight::Medium) + 20.0;
+        let r = Rect::new(bar.cx() - lw / 2.0, bar.y - 34.0, lw, 26.0);
+        p.panel(r, 8.0, MENU);
+        p.text(&label, r, 12.0, Weight::Medium, Align::Center, TEXT);
+    }
+    /// Andamento da cópia, no lugar do aviso temporário.
+    fn paint_export(&mut self, p: &mut Painter) {
+        let Some(e) = &self.export else { return };
+        let k = e.percent();
+        let t = format!("Salvando cópia… {k}%");
+        let tw = p.measure("Salvando cópia… 100%", 13.0, Weight::Medium);
+        let r = Rect::new(16.0, 48.0, tw + 48.0, 34.0);
+        p.panel(r, 8.0, FLOAT);
+        p.text(&t, Rect::new(r.x + 12.0, r.y, tw, 32.0), 13.0, Weight::Medium, Align::Left, TEXT);
+        p.fill(Rect::new(r.x + 12.0, r.bottom() - 5.0, tw * k as f32 / 100.0, 2.0), 1.0, CUT);
+        self.button(p, Hit::ExportCancel, Rect::new(r.right() - 30.0, r.y + 5.0, 24.0, 24.0), Icon::Close, 13.0, DIM);
+    }
+    fn paint_bar(&mut self, p: &mut Painter, w: f32) {
+        let bar = self.bar_panel(p, w);
+        let bw = bar.w;
         let Some(m) = &self.media else { return };
         let (dur, sub_on, has_chapters) = (m.duration, m.sub().is_some(), !m.chapters.is_empty());
         let pos = m.pos.min(dur.max(m.pos));
@@ -211,8 +302,9 @@ impl App {
         let full = (Hit::Full, if self.fullscreen { Icon::ExitFullscreen } else { Icon::Fullscreen }, 17.0);
         let sub = (Hit::Subs, Icon::Subtitles, 19.0);
         let all = [full, (Hit::Pip, Icon::Pip, 18.0), (Hit::Settings, Icon::Settings, 18.0), (Hit::Audio, Icon::Audio, 18.0), sub];
+        let wide = [full, all[1], all[2], (Hit::Trim, Icon::Scissors, 17.0), all[3], sub];
         let few = [full, (Hit::More, Icon::More, 18.0), sub];
-        for (hit, icon, size) in if bw >= 544.0 { &all[..] } else { &few[..] } {
+        for (hit, icon, size) in if bw >= 640.0 { &wide[..] } else if bw >= 544.0 { &all[..] } else { &few[..] } {
             let c = if *hit == Hit::Subs && !sub_on { DIM } else { TEXT };
             self.button(p, *hit, b(x), *icon, *size, c);
             x -= 34.0;
@@ -248,7 +340,7 @@ impl App {
         self.button(p, Hit::PipRestore, Rect::new(6.0, 6.0, 32.0, 32.0), Icon::Pip, 17.0, TEXT);
         self.button(p, Hit::Close, Rect::new(w - 38.0, 6.0, 32.0, 32.0), Icon::Close, 16.0, TEXT);
         let r = Rect::new(w / 2.0 - 24.0, h / 2.0 - 24.0, 48.0, 48.0);
-        p.circle(r.cx(), r.cy(), 24.0, FLOAT);
+        p.glass(r, 24.0, FLOAT);
         p.circle(r.cx(), r.cy(), 24.0, Color::white(0.12 * self.glow(Hit::Play)));
         p.icon(if self.media.as_ref().is_some_and(|m| m.playing()) { Icon::Pause } else { Icon::Play }, r, 20.0, TEXT);
         self.hits.push((r, Hit::Play));
@@ -264,7 +356,7 @@ impl App {
         p.alpha = a;
         let t = self.toast_text.clone();
         let tw = p.measure(&t, 13.0, Weight::Medium).min(w - 64.0);
-        let r = Rect::new(16.0, if self.pip { 44.0 } else { 48.0 }, tw + 24.0, 32.0);
+        let r = Rect::new(16.0, if self.pip { 44.0 } else if self.export.is_some() { 90.0 } else { 48.0 }, tw + 24.0, 32.0);
         p.panel(r, 8.0, FLOAT);
         p.text(&t, Rect::new(r.x + 12.0, r.y, tw, r.h), 13.0, Weight::Medium, Align::Left, TEXT);
         p.alpha = 1.0;
@@ -280,11 +372,26 @@ impl App {
         }
     }
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32) {
-        let mut m = self.menu.take().unwrap();
-        let mw = 288.0f32.min(w - 16.0);
+        let mut all = std::mem::take(&mut self.menu);
+        let first = if self.cascade() { 0 } else { all.len() - 1 };
+        for level in first..all.len() {
+            let (outer, m) = all.split_at_mut(level);
+            let parent = if level > first { outer.last() } else { None };
+            self.paint_menu_level(p, w, h, level, parent, &mut m[0]);
+        }
+        self.menu = all;
+    }
+    fn paint_menu_level(&mut self, p: &mut Painter, w: f32, h: f32, level: usize, parent: Option<&Menu>, m: &mut Menu) {
+        let mw = MENU_W.min(w - 16.0);
         let content: f32 = m.rows.iter().map(Row::height).sum::<f32>() + 12.0;
         let bar = self.rect_of(Hit::Bar);
-        let (x, y, mh) = if m.from_bar {
+        let (x, y, mh) = if let Some(q) = parent {
+            // Ao lado da linha que o abriu; sem espaço à direita, passa para a esquerda.
+            let mh = content.min(h - 16.0);
+            let (right, left) = (q.rect.right() + 2.0, q.rect.x - mw - 2.0);
+            let x = if right + mw <= w - 8.0 { right } else if left >= 8.0 { left } else { w - mw - 8.0 };
+            (x, (q.rect.y + q.row_top(m.from) - q.scroll).min(h - mh - 8.0), mh)
+        } else if m.from_bar {
             let bottom = bar.map_or(h - 120.0, |b| b.y) - 8.0;
             // Em janelas baixas o menu pode cobrir a barra.
             let (bottom, space) = if bottom - 48.0 < 180.0 { (h - 8.0, h - 16.0) } else { (bottom, bottom - 48.0) };
@@ -296,11 +403,13 @@ impl App {
         };
         let r = Rect::new(x.clamp(8.0, (w - mw - 8.0).max(8.0)).round(), y.max(8.0).round(), mw, mh);
         m.scroll = m.scroll.clamp(0.0, (content - mh).max(0.0));
+        m.rect = r;
+        let key = |i| menu_key_of(level, i);
         let a = m.open.get();
         let r = Rect::new(r.x, r.y + (1.0 - a) * 6.0, r.w, r.h);
         p.alpha = a;
         p.panel(r, 12.0, MENU);
-        self.hits.push((r, Hit::MenuPanel));
+        self.hits.push((r, Hit::MenuPanel(key(0))));
         let mut hits = vec![];
         let mut cy = r.y + 6.0 - m.scroll;
         let inner = Rect::new(r.x, r.y + 5.0, r.w, r.h - 10.0);
@@ -318,14 +427,14 @@ impl App {
                 Row::Sep => p.fill(Rect::new(rr.x + 8.0, rr.y + 4.0, rr.w - 16.0, 1.0), 0.0, Color::white(0.08)),
                 Row::Header(t) => p.text(t, label(rr.w - 20.0, 10.0), 11.0, Weight::Semibold, Align::Left, OFF.alpha(1.0)),
                 Row::Note(t) => p.text(t, label(rr.w - 20.0, 10.0), 11.0, Weight::Regular, Align::Left, DIM),
-                Row::Back(t, _) => {
+                Row::Back(t) => {
                     if sel { p.fill(rr, 7.0, Color::white(0.08)); }
                     p.icon(Icon::ChevronLeft, Rect::new(rr.x + 4.0, rr.y, 20.0, rh), 15.0, DIM);
                     p.text(t, label(rr.w - 40.0, 28.0), 13.0, Weight::Semibold, Align::Left, TEXT);
-                    hits.push((clipped(rr), Hit::MenuRow(i)));
+                    hits.push((clipped(rr), Hit::MenuRow(key(i))));
                 }
                 Row::Item { label: t, act, checked, detail } => {
-                    if sel { p.fill(rr, 7.0, Color::white(if self.pressed == Some(Hit::MenuRow(i)) { 0.16 } else { 0.10 })); }
+                    if sel { p.fill(rr, 7.0, Color::white(if self.pressed == Some(Hit::MenuRow(key(i))) { 0.16 } else { 0.10 })); }
                     // Escolhas marcam à esquerda, como uma lista; opções liga/desliga marcam à direita.
                     let option = matches!(act, Act::Toggle(_));
                     let left = if checked.is_some() && !option { 30.0 } else { 10.0 };
@@ -336,7 +445,7 @@ impl App {
                     p.text(t, label(rr.w - left - tail - 10.0, left), 13.0, Weight::Regular, Align::Left, TEXT);
                     if nav { p.icon(Icon::ChevronRight, Rect::new(rr.right() - 24.0, rr.y, 20.0, rh), 14.0, OFF); }
                     if dw > 0.0 { p.text(detail, Rect::new(rr.right() - tail - 4.0, rr.y, dw, rh), 11.0, Weight::Regular, Align::Right, DIM); }
-                    hits.push((clipped(rr), Hit::MenuRow(i)));
+                    hits.push((clipped(rr), Hit::MenuRow(key(i))));
                 }
                 Row::Step { label: t, param } => {
                     if sel { p.fill(rr, 7.0, Color::white(0.06)); }
@@ -344,7 +453,7 @@ impl App {
                     let plus = Rect::new(rr.right() - 28.0, rr.y + 4.0, 24.0, 24.0);
                     let val = Rect::new(plus.x - 90.0, rr.y + 4.0, 88.0, 24.0);
                     let minus = Rect::new(val.x - 26.0, rr.y + 4.0, 24.0, 24.0);
-                    for (q, hit, icon) in [(minus, Hit::MenuMinus(i), Icon::Minus), (plus, Hit::MenuPlus(i), Icon::Plus)] {
+                    for (q, hit, icon) in [(minus, Hit::MenuMinus(key(i)), Icon::Minus), (plus, Hit::MenuPlus(key(i)), Icon::Plus)] {
                         let on = self.pressed == Some(hit);
                         p.fill(q, 7.0, Color::white(if on { 0.20 } else { 0.06 + 0.08 * self.glow(hit) }));
                         p.icon(icon, q, 13.0, TEXT);
@@ -356,11 +465,11 @@ impl App {
                             p.text(&format!("{s}|"), val, 12.0, Weight::Medium, Align::Center, TEXT);
                         }
                         _ => {
-                            if App::param_editable(*param) && self.glow(Hit::MenuValue(i)) > 0.0 { p.fill(val, 6.0, Color::white(0.06 * self.glow(Hit::MenuValue(i)))); }
+                            if App::param_editable(*param) && self.glow(Hit::MenuValue(key(i))) > 0.0 { p.fill(val, 6.0, Color::white(0.06 * self.glow(Hit::MenuValue(key(i))))); }
                             p.text(&self.param_value(*param), val, 12.0, Weight::Medium, Align::Center, TEXT);
                         }
                     }
-                    hits.push((clipped(val), Hit::MenuValue(i)));
+                    hits.push((clipped(val), Hit::MenuValue(key(i))));
                 }
             }
         }
@@ -372,7 +481,6 @@ impl App {
         p.alpha = 1.0;
         self.hits.extend(hits);
         m.rows = rows;
-        self.menu = Some(m);
     }
     /// Índice da linha sob `y` na playlist.
     pub fn list_index_at(&self, y: f32) -> usize { (((y - LIST_TOP + self.list_scroll) / LIST_ROW).max(0.0) as usize).min(self.list.items.len().saturating_sub(1)) }
@@ -380,7 +488,7 @@ impl App {
         let lw = LIST_W.min(w);
         let r = Rect::new(w - lw * open, 0.0, lw, h);
         p.alpha = 1.0;
-        p.fill(r, 0.0, Color(16.0 / 255.0, 16.0 / 255.0, 16.0 / 255.0, 0.96));
+        p.glass(r, 0.0, LIST);
         p.fill(Rect::new(r.x, 0.0, 1.0, h), 0.0, Color::white(0.08));
         self.hits.push((r, Hit::ListPanel));
         p.text("Playlist", Rect::new(r.x + 16.0, 48.0, 140.0, 36.0), 16.0, Weight::Semibold, Align::Left, TEXT);
@@ -451,6 +559,12 @@ impl App {
             Hit::PipRestore => "Restaurar janela  I",
             Hit::Full => "Tela cheia  F",
             Hit::More => "Mais",
+            Hit::Trim => "Cortar vídeo  T",
+            Hit::TrimStart => "Início  ← →  I",
+            Hit::TrimEnd => "Fim  ← →  O",
+            Hit::TrimCancel => "Cancelar  Esc",
+            Hit::TrimSave => "Escolher onde salvar  Enter",
+            Hit::ExportCancel => "Cancelar cópia",
             Hit::ListAdd => "Adicionar arquivos",
             Hit::ListClear => "Limpar playlist",
             Hit::ListClose => "Fechar playlist  P",

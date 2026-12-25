@@ -72,6 +72,8 @@ pub struct Settings {
     pub hide_when_paused: bool,
     pub show_remaining: bool,
     pub high_quality: bool,
+    /// Ampliação por IA das placas RTX.
+    pub rtx_upscale: bool,
     pub hwdec: usize,
     pub passthrough: bool,
     pub audio_device: String,
@@ -82,7 +84,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self { volume: 100.0, muted: false, amplify: false, repeat: Repeat::Off, shuffle: false, resume: true, thumbnails: false,
-            hide_when_paused: false, show_remaining: false, high_quality: false, hwdec: 0, passthrough: false, audio_device: "auto".into(),
+            hide_when_paused: false, show_remaining: false, high_quality: false, rtx_upscale: false, hwdec: 0, passthrough: false, audio_device: "auto".into(),
             sub_langs: ["pt-br", "pt", "en"].map(Into::into).into(), audio_langs: vec![], sub_style: SubStyle::default() }
     }
 }

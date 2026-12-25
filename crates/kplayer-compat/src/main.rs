@@ -126,7 +126,7 @@ fn main() {
     if sw { args.remove(0); }
     let g = gpu().expect("D3D11");
     let m = Mpv::load(std::path::Path::new(&args[0])).expect("libmpv");
-    for (k, v) in [("config", "no"), ("vo", "libmpv"), ("ao", "null"), ("osd-level", "0"), ("hwdec", if sw { "no" } else { "auto-safe" }),
+    for (k, v) in [("config", "no"), ("vo", "libmpv"), ("ao", "null"), ("osd-level", "0"), ("gpu-hwdec-interop", "d3d11va"), ("hwdec", if sw { "no" } else { "auto-safe" }),
         ("background", "color"), ("background-color", "#000000"), ("load-scripts", "no"), ("keep-open", "yes")] {
         if let Err(e) = m.set_option(k, v) { eprintln!("{e}"); }
     }

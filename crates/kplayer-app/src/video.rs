@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::*;
 
 #[derive(Clone, Copy, PartialEq)]
-struct Want { size: (u32, u32), pq: bool, deep: bool, visible: bool, quit: bool, generation: u64 }
+struct Want { size: (u32, u32), pq: bool, deep: bool, visible: bool, blank: bool, quit: bool, generation: u64 }
 
 struct Shared { want: Mutex<Want>, done: Mutex<u64>, cv: Condvar, wake: HANDLE }
 unsafe impl Send for Shared {}
@@ -34,7 +34,7 @@ impl VideoThread {
     /// `lost` é chamado se o dispositivo gráfico for removido.
     pub fn start(gpu: Arc<Gpu>, mpv: Mpv, mut render: RenderContext, swap: IDXGISwapChain3, size: (u32, u32), lost: impl Fn() + Send + 'static) -> windows::core::Result<Self> {
         let wake = unsafe { CreateEventW(None, false, false, None)? };
-        let want = Want { size, pq: false, deep: false, visible: true, quit: false, generation: 0 };
+        let want = Want { size, pq: false, deep: false, visible: true, blank: false, quit: false, generation: 0 };
         let shared = Arc::new(Shared { want: Mutex::new(want), done: Mutex::new(0), cv: Condvar::new(), wake });
         unsafe { render.set_update_callback(Some(on_update), wake.0) };
         let (s, swap) = (shared.clone(), Swap(swap));
@@ -66,6 +66,8 @@ impl VideoThread {
         let _ = self.shared.cv.wait_timeout_while(done, Duration::from_millis(60), |d| *d < g);
     }
     pub fn set_visible(&self, v: bool) { self.change(|w| w.visible = v); }
+    /// Tela preta no lugar do vídeo, sem o último quadro.
+    pub fn set_blank(&self, on: bool) { self.change(|w| w.blank = on); }
     /// `pq`: saída HDR10. `deep`: 10 bits por canal.
     pub fn set_output(&self, pq: bool, deep: bool) { self.change(|w| (w.pq, w.deep) = (pq, deep)); }
 }
@@ -77,6 +79,16 @@ impl Drop for VideoThread {
     }
 }
 
+/// Apresenta um quadro preto. Exige o bloqueio da GPU.
+unsafe fn clear(gpu: &Gpu, swap: &IDXGISwapChain3) -> windows::core::Result<()> {
+    unsafe {
+        let tex: ID3D11Texture2D = swap.GetBuffer(0)?;
+        let mut view = None;
+        gpu.device.CreateRenderTargetView(&tex, None, Some(&mut view))?;
+        if let (Some(v), Ok(ctx)) = (view, gpu.device.GetImmediateContext()) { ctx.ClearRenderTargetView(&v, &[0.0, 0.0, 0.0, 1.0]); }
+        swap.Present(0, DXGI_PRESENT(0)).ok()
+    }
+}
 fn run(gpu: &Gpu, mpv: &Mpv, mut render: RenderContext, swap: &IDXGISwapChain3, s: &Shared, initial: Want) -> windows::core::Result<()> {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -103,6 +115,16 @@ fn run(gpu: &Gpu, mpv: &Mpv, mut render: RenderContext, swap: &IDXGISwapChain3, 
             if !fresh && !changed { continue; }
             if !cur.visible {
                 if fresh { render.skip(); }
+                *s.done.lock().unwrap() = cur.generation;
+                s.cv.notify_all();
+                continue;
+            }
+            if cur.blank {
+                if fresh { render.skip(); }
+                if changed {
+                    let _g = gpu.lock();
+                    if let Err(e) = clear(gpu, swap) { break Err(e); }
+                }
                 *s.done.lock().unwrap() = cur.generation;
                 s.cv.notify_all();
                 continue;

@@ -13,11 +13,11 @@ pub enum Param {
     SubSpacing, SubAlign, SubBright, SubEncoding, SubLang, AudioLang, Zoom, Aspect, Rotation, Hwdec, Repeat,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Toggle { Bold, OverrideAss, Amplify, Passthrough, Shuffle, Resume, Thumbnails, HidePaused, Quality, Mirror }
+pub enum Toggle { Bold, OverrideAss, Amplify, Passthrough, Shuffle, Resume, Thumbnails, HidePaused, Quality, Upscale, Mirror }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act { Page(Page), Cmd(Cmd), Sub(Option<i64>), Audio(i64), Device(String), Chapter(f64), Recent(PathBuf), Speed(f64), Toggle(Toggle), ClearRecent, ResetStyle }
 #[derive(Clone, Debug)]
-pub enum Row { Header(String), Back(String, Page), Note(String), Sep, Item { label: String, act: Act, checked: Option<bool>, detail: String }, Step { label: String, param: Param } }
+pub enum Row { Header(String), Back(String), Note(String), Sep, Item { label: String, act: Act, checked: Option<bool>, detail: String }, Step { label: String, param: Param } }
 impl Row {
     pub fn height(&self) -> f32 { match self { Row::Sep => 9.0, Row::Header(_) => 28.0, Row::Note(_) => 26.0, _ => 32.0 } }
 }
@@ -56,6 +56,7 @@ impl App {
                     r.push(item("Picture-in-Picture", Act::Cmd(Cmd::Pip), "I"));
                     r.push(item("Tela cheia", Act::Cmd(Cmd::Fullscreen), "F"));
                     r.push(item("Capturar imagem", Act::Cmd(Cmd::Screenshot), "S"));
+                    r.push(item("Cortar vídeo…", Act::Cmd(Cmd::Trim), "T"));
                     r.push(item("Parar", Act::Cmd(Cmd::Stop), "Ctrl+S"));
                 }
                 r.push(item("Avançado", Act::Page(Advanced), ""));
@@ -76,7 +77,7 @@ impl App {
                 r.push(item("Personalizar aparência…", Act::Page(SubStyle), ""));
             }
             SubStyle => {
-                r.push(Row::Back("Aparência das legendas".into(), Subs));
+                r.push(Row::Back("Aparência das legendas".into()));
                 if media.and_then(|m| m.sub()).is_some_and(|t| t.bitmap) { r.push(Row::Note("Legenda em imagem: só a posição se aplica".into())); }
                 for (l, p) in [("Fonte", Param::SubFont), ("Tamanho", Param::SubSize), ("Cor", Param::SubColor), ("Opacidade", Param::SubOpacity), ("Brilho", Param::SubBright)] { r.push(step(l, p)); }
                 r.push(check("Negrito", Act::Toggle(Toggle::Bold), s.sub_style.bold));
@@ -96,7 +97,7 @@ impl App {
                 r.push(check("Passthrough digital", Act::Toggle(Toggle::Passthrough), s.passthrough));
             }
             Devices => {
-                r.push(Row::Back("Dispositivo de saída".into(), Audio));
+                r.push(Row::Back("Dispositivo de saída".into()));
                 for (id, name) in &self.devices { r.push(check(name, Act::Device(id.clone()), *id == s.audio_device)); }
             }
             Settings => {
@@ -108,24 +109,26 @@ impl App {
                 r.push(Row::Sep);
                 r.push(item("Abrir vídeo…", Act::Cmd(Cmd::Open), "Ctrl+O"));
                 r.push(item("Capturar imagem", Act::Cmd(Cmd::Screenshot), "S"));
+                if media.is_some() { r.push(item("Cortar vídeo…", Act::Cmd(Cmd::Trim), "T")); }
                 r.push(Row::Sep);
                 r.push(item("Avançado", Act::Page(Advanced), ""));
             }
             Speed => {
-                r.push(Row::Back("Velocidade".into(), Settings));
+                r.push(Row::Back("Velocidade".into()));
                 let v = media.map_or(1.0, |m| m.speed);
                 for x in SPEEDS { r.push(check(if *x == 1.0 { "Normal".into() } else { format::speed(*x) }, Act::Speed(*x), (v - x).abs() < 0.001)); }
                 r.push(Row::Sep);
                 r.push(step("Personalizada", Param::Speed));
             }
             Picture => {
-                r.push(Row::Back("Imagem".into(), Settings));
+                r.push(Row::Back("Imagem".into()));
                 for (l, p) in [("Proporção", Param::Aspect), ("Zoom", Param::Zoom), ("Rotação", Param::Rotation)] { r.push(step(l, p)); }
                 r.push(check("Espelhar", Act::Toggle(Toggle::Mirror), self.view.mirror));
                 r.push(check("Alta qualidade de escala", Act::Toggle(Toggle::Quality), s.high_quality));
+                if self.gpu.rtx { r.push(check("Ampliar com IA (RTX)", Act::Toggle(Toggle::Upscale), s.rtx_upscale)); }
             }
             Playback => {
-                r.push(Row::Back("Reprodução".into(), Settings));
+                r.push(Row::Back("Reprodução".into()));
                 r.push(step("Repetir", Param::Repeat));
                 r.push(check("Ordem aleatória", Act::Toggle(Toggle::Shuffle), s.shuffle));
                 r.push(check("Continuar de onde parou", Act::Toggle(Toggle::Resume), s.resume));
@@ -138,7 +141,7 @@ impl App {
                 }
             }
             Chapters => {
-                r.push(Row::Back("Capítulos".into(), Settings));
+                r.push(Row::Back("Capítulos".into()));
                 if let Some(m) = media {
                     let cur = m.chapters.iter().rposition(|c| c.0 <= m.pos + 0.05);
                     for (i, (t, name)) in m.chapters.iter().enumerate() {
@@ -147,14 +150,14 @@ impl App {
                 }
             }
             Advanced => {
-                r.push(Row::Back("Avançado".into(), Settings));
+                r.push(Row::Back("Avançado".into()));
                 r.push(step("Decodificação", Param::Hwdec));
                 r.push(check("Miniaturas na timeline", Act::Toggle(Toggle::Thumbnails), s.thumbnails));
                 r.push(check("Ocultar interface na pausa", Act::Toggle(Toggle::HidePaused), s.hide_when_paused));
                 r.push(item("Estatísticas", Act::Cmd(Cmd::Stats), "Ctrl+I"));
             }
             Recent => {
-                r.push(Row::Back("Recentes".into(), Root));
+                r.push(Row::Back("Recentes".into()));
                 let v = self.recent_files();
                 if v.is_empty() { r.push(Row::Note("Nenhum arquivo recente".into())); } else {
                     for p in v { r.push(item(kplayer_core::files::name(&p), Act::Recent(p), "")); }
@@ -244,7 +247,7 @@ impl App {
                 let v = self.settings.audio_langs.first().cloned().unwrap_or_default();
                 self.set("alang", &v);
             }
-            Param::Zoom => { self.view.zoom = (self.view.zoom + dir * 10).clamp(50, 400); self.apply_picture() }
+            Param::Zoom => { self.view.zoom = (self.view.zoom + dir * 10).clamp(50, 400); self.apply_picture(); self.apply_upscale() }
             Param::Aspect => { self.view.aspect = cycle(self.view.aspect, ASPECTS.len(), dir); self.apply_picture() }
             Param::Rotation => { self.view.rotation = (self.view.rotation + dir * 90).rem_euclid(360); self.apply_picture() }
             Param::Hwdec => {
@@ -284,6 +287,7 @@ impl App {
             Toggle::Thumbnails => &mut s.thumbnails,
             Toggle::HidePaused => &mut s.hide_when_paused,
             Toggle::Quality => &mut s.high_quality,
+            Toggle::Upscale => &mut s.rtx_upscale,
             Toggle::Mirror => &mut self.view.mirror,
         };
         *flag = !*flag;
@@ -293,8 +297,12 @@ impl App {
             Toggle::Amplify => if !on && self.settings.volume > 100.0 { self.set_volume(100.0) },
             Toggle::Passthrough => self.apply_passthrough(),
             Toggle::Shuffle => self.list.set_shuffle(on),
-            Toggle::Thumbnails => if !on { self.thumbs = None; self.painter.as_mut().unwrap().drop_image() },
+            Toggle::Thumbnails => if !on { self.thumbs = None; self.painter.as_mut().unwrap().drop_images() },
             Toggle::Quality => self.apply_quality(),
+            Toggle::Upscale => {
+                self.apply_upscale();
+                if on && self.media.is_some() && self.upscale.get() == 0.0 { self.toast(if self.media.as_ref().is_some_and(|m| m.hdr) { "Não se aplica a vídeo HDR" } else { "Entra em ação quando o vídeo for ampliado" }) }
+            }
             Toggle::Mirror => self.apply_picture(),
             Toggle::Resume | Toggle::HidePaused => {}
         }

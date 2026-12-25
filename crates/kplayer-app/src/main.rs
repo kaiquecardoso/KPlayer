@@ -6,6 +6,7 @@ mod icons;
 mod menu;
 mod player;
 mod thumbs;
+mod trim;
 mod video;
 mod view;
 mod window;
@@ -56,12 +57,13 @@ fn start() -> Result<()> {
     window::install(App {
         hwnd, monitor, display: Default::default(), gpu, painter: Some(painter), engine: None, media: None, seeker: Default::default(), list,
         settings, history, log_file: std::env::var_os("KPLAYER_LOG").map(PathBuf::from), dirs: Dirs { data, pictures }, dll,
-        thumbs: None, devices: vec![], errors: 0, ab: (None, None), view: ViewState { zoom: 100, rotation: 0, aspect: 0, mirror: false },
+        upscale: Default::default(), thumbs: None, trim: None, export: None, devices: vec![], errors: 0, ab: (None, None), view: ViewState { zoom: 100, rotation: 0, aspect: 0, mirror: false },
         size_px: size, scale, maximized: false, fullscreen: false, pip: false, pinned: false, drop_hover: Anim::at(0.0), hits: vec![], hot: None, pressed: None,
         glow: Default::default(), mouse: (-1.0, -1.0), drag: Drag::None, controls: Anim::at(1.0), cursor_hidden: false, tip: None, toast_text: String::new(),
-        toast_anim: Anim::at(0.0), menu: None, edit: None, list_open: Anim::at(0.0), list_scroll: 0.0, stats: None, sub_pos: std::cell::Cell::new(-1), dirty: true, motion: !window::reduced_motion(), effects: vec![],
+        toast_anim: Anim::at(0.0), menu: vec![], menu_hover: 0, edit: None, list_open: Anim::at(0.0), list_scroll: 0.0, stats: None, sub_pos: std::cell::Cell::new(-1), dirty: true, motion: !window::reduced_motion(), effects: vec![],
     });
     window::redraw_if_needed();
+    window::with(|a| a.log_memory("primeiro quadro da interface"));
     unsafe { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); }
 
     let (mut at, mut files) = (None, vec![]);
@@ -87,11 +89,18 @@ fn run_loop() {
                 DispatchMessageW(&m);
             }
         }
-        if !window::redraw_if_needed() { unsafe { let _ = WaitMessage(); } }
+        // WM_QUIT pode se perder em um laço interno do Windows; a janela destruída já basta para sair.
+        if window::ENDED.load(std::sync::atomic::Ordering::SeqCst) { return; }
+        // INPUTAVAILABLE: acorda também com mensagens que alguém já espiou sem retirar, o que WaitMessage ignora.
+        if !window::redraw_if_needed() && !window::ENDED.load(std::sync::atomic::Ordering::SeqCst) {
+            unsafe { MsgWaitForMultipleObjectsEx(None, windows::Win32::System::Threading::INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
+        }
     }
 }
 
 fn main() {
+    // O instalador procura este nome para pedir que o KPlayer seja fechado. O identificador vive até o fim do processo.
+    let _running = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, w!("KPlayerRunning")) };
     unsafe { let _ = OleInitialize(None); }
     if let Err(e) = start() {
         let text = HSTRING::from(format!("O KPlayer não pôde iniciar.\n\n{}", e.message()));

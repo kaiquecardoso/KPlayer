@@ -15,6 +15,16 @@ const SUB_USER: u64 = 102;
 const SHOT: u64 = 103;
 const PROPS: &[&str] = &["pause", "time-pos", "duration", "track-list", "chapter-list", "eof-reached", "video-params", "hwdec-current", "speed"];
 
+/// Fator de ampliação, em degraus para não refazer o filtro a cada pixel de redimensionamento. Zero: sem ampliação.
+fn upscale_factor(video: (f64, f64), area: (f64, f64), zoom: f64) -> f64 {
+    if video.0 <= 0.0 || video.1 <= 0.0 { return 0.0; }
+    let need = (area.0 / video.0).min(area.1 / video.1) * zoom;
+    // A saída fica em até 4K: acima disso o custo cresce sem ganho visível.
+    let limit = 3840.0 / video.0.max(video.1);
+    if need < 1.1 { return 0.0; }
+    [1.5, 2.0, 3.0, 4.0].into_iter().filter(|k| *k <= limit + 0.01).find(|k| *k >= need - 0.05).or([4.0, 3.0, 2.0, 1.5].into_iter().find(|k| *k <= limit + 0.01)).unwrap_or(0.0)
+}
+
 pub struct Engine { pub video: VideoThread, pub mpv: Mpv }
 
 #[derive(Clone, Default)]
@@ -31,6 +41,8 @@ pub struct Media {
     pub tracks: Vec<Track>,
     pub chapters: Vec<(f64, String)>,
     pub size: (f64, f64),
+    /// Sem imagem para mostrar: arquivo só de áudio e sem capa.
+    pub sound_only: bool,
     pub hdr: bool,
     pub deep: bool,
     pub hwdec: String,
@@ -43,13 +55,19 @@ pub struct Media {
     saved_at: f64,
 }
 impl Media {
+    pub fn has_image(&self) -> bool { self.size.0 > 0.0 && !self.sound_only }
     pub fn playing(&self) -> bool { self.loaded && !self.paused && !self.eof }
     pub fn sub(&self) -> Option<&Track> { self.tracks.iter().find(|t| !t.audio && t.selected) }
     pub fn of(&self, audio: bool) -> impl Iterator<Item = &Track> { self.tracks.iter().filter(move |t| t.audio == audio) }
 }
 
 #[derive(Default)]
-pub struct Seeker { inflight: Option<Instant>, next: Option<(f64, bool)> }
+pub struct Seeker { inflight: Option<Instant>, next: Option<(f64, bool)>, last: Option<(f64, bool)>, scrub: Option<Scrub> }
+/// Arraste na barra de progresso: o motor fica pausado, sem mudar o estado mostrado.
+#[derive(Default)]
+struct Scrub { done: u32, total_ms: u128, worst_ms: u128, coarse: bool }
+/// Uma busca exata acima disto deixa a imagem atrás do mouse.
+const LATE_MS: u128 = 150;
 
 unsafe extern "C" fn wake(ctx: *mut std::ffi::c_void) { crate::window::post_wake(ctx) }
 
@@ -85,12 +103,17 @@ fn parse_tracks(n: &Node) -> Vec<Track> {
 impl App {
     fn start_engine(&mut self) -> Result<(), String> {
         if self.engine.is_some() { return Ok(()); }
+        self.log_memory("antes do motor");
         let mpv = Mpv::load(&self.dll).map_err(|e| e.0)?;
+        self.log_memory("DLL carregada");
         let s = &self.settings;
         let pictures = self.dirs.pictures.to_string_lossy().into_owned();
         let langs = |v: &[String]| v.iter().flat_map(|l| match l.as_str() { "pt-br" => vec!["pt-BR", "pob", "pb"], "pt" => vec!["pt", "por"], "en" => vec!["en", "eng"], "es" => vec!["es", "spa"], "ja" => vec!["ja", "jpn"], o => vec![o] }.into_iter().map(String::from).collect::<Vec<_>>()).collect::<Vec<_>>().join(",");
         let alang = langs(&s.audio_langs);
         let volume = s.volume.to_string();
+        let shaders = self.dirs.data.join("shaders");
+        let _ = std::fs::create_dir_all(&shaders);
+        let shaders = shaders.to_string_lossy().into_owned();
         let options: &[(&str, &str)] = &[
             ("config", "no"), ("terminal", "no"), ("vo", "libmpv"), ("ao", "wasapi"), ("osc", "no"), ("osd-level", "0"), ("osd-bar", "no"),
             ("load-scripts", "no"), ("ytdl", "no"), ("load-stats-overlay", "no"), ("load-console", "no"), ("load-auto-profiles", "no"),
@@ -98,6 +121,10 @@ impl App {
             ("input-default-bindings", "no"), ("input-builtin-bindings", "no"), ("media-controls", "no"), ("idle", "yes"), ("keep-open", "yes"), ("keep-open-pause", "no"),
             ("background", "color"), ("background-color", "#000000"), ("target-prim", "bt.709"), ("video-sync", "audio"), ("interpolation", "no"),
             ("hwdec", HWDEC.get(s.hwdec).unwrap_or(&HWDEC[0]).1), ("vd-lavc-dr", "yes"),
+            // Só a ponte D3D11: "auto" também inicializa Direct3D 9 (+25 MB); "no" perde o caminho sem cópia.
+            ("gpu-hwdec-interop", "d3d11va"),
+            // Reaproveitar shaders compilados evita a memória residual do compilador.
+            ("gpu-shader-cache", "yes"), ("gpu-shader-cache-dir", &shaders),
             // Arquivos locais: poucos segundos de leitura antecipada bastam.
             ("demuxer-max-bytes", "48MiB"), ("demuxer-max-back-bytes", "8MiB"), ("demuxer-readahead-secs", "3"), ("cache", "no"),
             ("audio-channels", "auto-safe"), ("audio-pitch-correction", "yes"), ("audio-device", &s.audio_device), ("audio-client-name", "KPlayer"),
@@ -108,21 +135,29 @@ impl App {
         for (k, v) in options {
             if let Err(e) = mpv.set_option(k, v) { self.log(&format!("opção recusada: {e}")); }
         }
+        // Diagnóstico: KPLAYER_MPV="opção=valor;opção=valor" sobrepõe a configuração.
+        for (k, v) in std::env::var("KPLAYER_MPV").unwrap_or_default().split(';').filter_map(|o| o.split_once('=')) {
+            if let Err(e) = mpv.set_option(k, v) { self.log(&format!("opção recusada: {e}")); }
+        }
         mpv.initialize().map_err(|e| e.0)?;
+        self.log_memory("motor inicializado");
         let _ = mpv.request_log("error");
         let render = unsafe { mpv.render_d3d11(self.gpu.device.as_raw()) }.map_err(|e| format!("renderizador: {e}"))?;
+        self.log_memory("renderizador criado");
         let size = self.size_px;
         let swap = self.gpu.swapchain(size.0, size.1, false).map_err(|e| e.message())?;
-        if let Some(p) = &self.painter { p.set_video(Some(&swap)); }
+        if let Some(p) = &mut self.painter { p.set_video(Some(&swap)); }
         let hwnd = self.hwnd.0 as usize;
         let video = VideoThread::start(self.gpu.clone(), mpv.clone(), render, swap, size, move || crate::window::post(hwnd, crate::window::WM_APP_LOST, 0)).map_err(|e| e.message())?;
         for (i, p) in PROPS.iter().enumerate() { let _ = mpv.observe(i as u64 + 1, p); }
         unsafe { mpv.set_wakeup(Some(wake), self.hwnd.0) };
         self.engine = Some(Engine { video, mpv });
+        self.upscale.set(0.0);
         self.apply_sub_style();
         self.apply_quality();
         self.apply_passthrough();
         self.apply_picture();
+        self.log_memory("motor pronto");
         Ok(())
     }
     pub fn set(&self, name: &str, value: &str) {
@@ -144,6 +179,15 @@ impl App {
             ("deband", "no", "yes"), ("dither-depth", "auto", "auto"), ("correct-downscaling", "no", "yes")] {
             self.set(k, if hq { high } else { econ });
         }
+    }
+    /// Amplia com a IA da placa só quando o vídeo é menor que a área em que aparece.
+    pub fn apply_upscale(&self) {
+        let area = (self.size_px.0 as f64, self.size_px.1 as f64);
+        let k = self.media.as_ref().filter(|m| self.settings.rtx_upscale && self.gpu.rtx && !m.hdr)
+            .map_or(0.0, |m| upscale_factor(m.size, area, self.view.zoom as f64 / 100.0));
+        if self.engine.is_none() || self.upscale.replace(k) == k { return; }
+        self.log(&format!("ampliação por IA: {k}"));
+        self.set("vf", &if k > 0.0 { format!("d3d11vpp=scale={k}:scaling-mode=nvidia") } else { String::new() });
     }
     pub fn apply_passthrough(&self) { self.set("audio-spdif", if self.settings.passthrough { "ac3,eac3,dts,dts-hd,truehd" } else { "" }); }
     pub fn apply_picture(&self) {
@@ -216,14 +260,19 @@ impl App {
         if let (Some(t), None) = (resume, at) { self.toast(&format!("Continuando de {}", format::time(t))); }
         self.seeker = Seeker::default();
         self.ab = (None, None);
+        self.trim = None;
         self.effects.push(Effect::Title(files::name(&path)));
         let previous = self.media.take();
-        self.media = Some(Media { path, pos: resume.unwrap_or(0.0), saved_at: resume.unwrap_or(0.0), speed: previous.as_ref().map_or(1.0, |m| m.speed), audio_delay: state.audio_delay, size: previous.map_or((0.0, 0.0), |m| m.size), ..Default::default() });
+        self.media = Some(Media { path, pos: resume.unwrap_or(0.0), saved_at: resume.unwrap_or(0.0), speed: previous.as_ref().map_or(1.0, |m| m.speed), audio_delay: state.audio_delay, sound_only: previous.as_ref().is_some_and(|m| m.sound_only), size: previous.map_or((0.0, 0.0), |m| m.size), ..Default::default() });
         self.show_controls();
     }
+    /// Apaga o último quadro da tela, para ele não reaparecer na próxima mídia.
+    fn blank_video(&self, on: bool) { if let Some(e) = &self.engine { e.video.set_blank(on) } }
     pub fn stop(&mut self) {
         self.save_position();
         self.command(0, &["stop"]);
+        self.blank_video(true);
+        self.trim = None;
         self.media = None;
         self.keep_awake();
         self.effects.push(Effect::Title("KPlayer".into()));
@@ -270,11 +319,48 @@ impl App {
             return;
         }
         self.seeker.inflight = Some(Instant::now());
+        self.seeker.last = Some((t, exact));
         self.command(SEEK, &["seek", &format!("{t:.4}"), if exact { "absolute+exact" } else { "absolute+keyframes" }]);
     }
     fn seek_done(&mut self) {
-        self.seeker.inflight = None;
+        let took = self.seeker.inflight.take().map(|i| i.elapsed().as_millis());
+        if let (Some(s), Some(ms)) = (&mut self.seeker.scrub, took) {
+            s.done += 1;
+            s.total_ms += ms;
+            s.worst_ms = s.worst_ms.max(ms);
+            s.coarse |= ms > LATE_MS;
+        }
         if let Some((t, exact)) = self.seeker.next.take() { self.seek_to(t, exact); }
+    }
+    pub fn scrub_start(&mut self) {
+        if self.media.is_none() { return; }
+        self.seeker.scrub = Some(Scrub::default());
+        self.set("pause", "yes");
+    }
+    pub fn scrub_to(&mut self, t: f64) {
+        let Some(s) = &mut self.seeker.scrub else { return };
+        // Vídeo pesado demais para quadros exatos: abandona a busca atrasada e segue pelos quadros-chave.
+        if !s.coarse && self.seeker.inflight.is_some_and(|i| i.elapsed().as_millis() > LATE_MS) {
+            s.coarse = true;
+            self.seeker.inflight = None;
+            self.seeker.next = None;
+        }
+        let coarse = s.coarse;
+        self.seek_to(t, !coarse);
+    }
+    /// Termina o arraste no quadro exato e retoma a reprodução, se era o caso.
+    pub fn scrub_end(&mut self, t: Option<f64>) {
+        let Some(s) = self.seeker.scrub.take() else { return };
+        self.log(&format!("arraste: {} buscas, {} ms em média, {} no pior caso{}", s.done, s.total_ms / s.done.max(1) as u128, s.worst_ms, if s.coarse { ", quadros-chave" } else { "" }));
+        if let Some(t) = t {
+            let at = self.seeker.next.or(self.seeker.last);
+            let same = at.zip(self.media.as_ref()).is_some_and(|((p, exact), m)| exact && (p - t.clamp(0.0, (m.duration - 0.05).max(0.0))).abs() < 0.001);
+            if !same { self.seek_to(t, true); }
+        }
+        let Some(m) = &self.media else { return };
+        let (paused, eof) = (m.paused, m.eof);
+        self.set("pause", if paused { "yes" } else { "no" });
+        if eof { self.ended(); }
     }
     pub fn seek_by(&mut self, d: f64) {
         let Some(t) = self.media.as_ref().map(|m| m.pos + d) else { return };
@@ -286,13 +372,20 @@ impl App {
     }
     pub fn play_pause(&mut self) {
         let Some(m) = &mut self.media else { return };
-        if m.eof {
-            self.seek_to(0.0, true);
+        // Durante um corte, reproduzir recomeça do início do trecho.
+        let restart = self.trim.filter(|t| m.paused && !(t.a - 0.05..t.b - 0.1).contains(&m.pos)).map(|t| t.a);
+        let start = m.paused && self.trim.is_some();
+        if m.eof || restart.is_some() {
+            m.paused = false;
+            if start { self.trim_loop(true); }
+            self.seek_to(restart.unwrap_or(0.0), true);
             self.set("pause", "no");
+            self.dirty = true;
             return;
         }
         m.paused = !m.paused;
         let p = m.paused;
+        if start { self.trim_loop(true); }
         self.set("pause", if p { "yes" } else { "no" });
         self.keep_awake();
         if p { self.save_position(); }
@@ -410,6 +503,7 @@ impl App {
             Event::Reply { id: SHOT, error } => self.toast(if error.is_none() { "Captura salva em Imagens\\KPlayer" } else { "Não foi possível salvar a captura" }),
             Event::Reply { error: Some(e), .. } => self.log(&e),
             Event::FileLoaded => {
+                self.log_memory("arquivo carregado");
                 self.errors = 0;
                 let Some(m) = &mut self.media else { return };
                 m.loaded = true;
@@ -436,15 +530,28 @@ impl App {
                 if self.errors < self.list.items.len() && self.list.next(false).is_some() { self.load_current(None); } else { self.stop(); }
                 self.toast(&format!("Não foi possível abrir {name}"));
             }
-            Event::Log { text, .. } => self.log(&text),
+            Event::Log { text, .. } => {
+                // Alguns formatos (como 4:2:2) não são aceitos: o motor segue sem o filtro.
+                if text.contains("Disabling filter d3d11vpp") { self.upscale.set(0.0); }
+                self.log(&text);
+            }
             _ => {}
         }
     }
+    fn ended(&mut self) {
+        if let Some(t) = self.trim { return self.seek_to(t.a, true); }
+        if self.list.repeat == kplayer_core::playlist::Repeat::One { return self.seek_to(0.0, true); }
+        self.save_position();
+        self.advance(true, true);
+        self.keep_awake();
+        self.show_controls_if_paused();
+    }
     fn on_property(&mut self, name: &str, v: Node) {
-        let dragging = self.drag_timeline();
+        let dragging = self.drag_timeline() || matches!(self.drag, crate::app::Drag::Trim(_));
         let Some(m) = &mut self.media else { return };
         self.dirty |= name != "time-pos";
         match name {
+            "pause" if self.seeker.scrub.is_some() => {}
             "pause" => { m.paused = v.flag(); self.keep_awake(); self.show_controls_if_paused(); }
             "time-pos" => {
                 let (Some(t), None) = (v.f64(), self.seeker.inflight) else { return };
@@ -460,31 +567,39 @@ impl App {
                 let d = m.duration;
                 if let Some(i) = self.list.current.and_then(|i| self.list.items.get_mut(i)) { i.duration = (d > 0.0).then_some(d); }
             }
-            "track-list" => m.tracks = parse_tracks(&v),
+            "track-list" => {
+                m.tracks = parse_tracks(&v);
+                // O tamanho vem da mídia anterior; quem diz se há imagem é a lista de faixas. A volta ao vídeo
+                // acontece em "video-params", já com o primeiro quadro pronto.
+                let kinds: Vec<_> = v.array().iter().filter_map(|t| t.get("type").str()).collect();
+                if !m.sound_only && kinds.contains(&"audio") && !kinds.contains(&"video") {
+                    m.sound_only = true;
+                    self.blank_video(true);
+                    self.show_controls();
+                }
+            }
             "chapter-list" => m.chapters = v.array().iter().enumerate().map(|(i, c)| {
                 (c.get("time").f64().unwrap_or(0.0), c.get("title").str().filter(|t| !t.is_empty()).map_or_else(|| format!("Capítulo {}", i + 1), Into::into))
             }).collect(),
             "eof-reached" => {
                 m.eof = v.flag() && m.loaded;
-                if m.eof {
-                    if self.list.repeat == kplayer_core::playlist::Repeat::One { return self.seek_to(0.0, true); }
-                    self.save_position();
-                    self.advance(true, true);
-                    self.keep_awake();
-                    self.show_controls_if_paused();
-                }
+                // Chegar ao fim arrastando só conta ao soltar.
+                if m.eof && self.seeker.scrub.is_none() { self.ended(); }
             }
             "video-params" => {
                 let (Some(w), Some(h)) = (v.get("dw").f64(), v.get("dh").f64()) else { return };
                 let turned = v.get("rotate").i64().unwrap_or(0) % 180 != 0;
                 let first = m.size == (0.0, 0.0);
                 m.size = if turned { (h, w) } else { (w, h) };
+                m.sound_only = false;
                 m.hdr = matches!(v.get("gamma").str(), Some("pq" | "hlg"));
                 let f = v.get("hw-pixelformat").str().or(v.get("pixelformat").str()).unwrap_or("");
                 m.deep = ["p010", "p012", "p016", "10", "12"].iter().any(|d| f.contains(d)) && f != "nv12";
                 let size = m.size;
+                self.blank_video(false);
                 self.apply_output();
                 if first { self.effects.push(Effect::Fit(size.0, size.1)); }
+                self.schedule_upscale();
             }
             "hwdec-current" => m.hwdec = v.str().unwrap_or("no").to_string(),
             "speed" => m.speed = v.f64().unwrap_or(1.0),
@@ -511,6 +626,7 @@ impl App {
             ("Formato", p.get("hw-pixelformat").str().map_or_else(|| ps("pixelformat"), Into::into)),
             ("Cor", format!("{} · {} · {}", ps("primaries"), ps("gamma"), ps("colorlevels"))),
             ("Saída", format!("{out} · {} bits", self.display.bits)),
+            ("Ampliação", match self.upscale.get() { k if k > 0.0 => format!("IA da RTX, {k}×"), _ => "comum".into() }),
             ("Quadros/s", format!("{:.3} (medido {:.2})", f("container-fps"), f("estimated-vf-fps"))),
             ("Descartados", format!("{} decodificação · {} saída", f("decoder-frame-drop-count"), f("frame-drop-count"))),
             ("Bitrate", format!("{:.1} Mb/s", f("video-bitrate") / 1e6)),
@@ -518,5 +634,21 @@ impl App {
             ("A/V", format!("{:+.3} s", f("avsync"))),
             ("Memória", format!("{:.0} MB", crate::window::private_memory() as f64 / 1048576.0)),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upscale_factor;
+    #[test]
+    fn upscales_only_when_enlarging() {
+        let (hd, uhd) = ((1920.0, 1080.0), (3840.0, 2160.0));
+        assert_eq!(upscale_factor(hd, hd, 1.0), 0.0);
+        assert_eq!(upscale_factor(hd, uhd, 1.0), 2.0);
+        assert_eq!(upscale_factor(uhd, uhd, 2.0), 0.0);
+        assert_eq!(upscale_factor((1280.0, 720.0), uhd, 1.0), 3.0);
+        assert_eq!(upscale_factor((640.0, 360.0), uhd, 1.0), 4.0);
+        assert_eq!(upscale_factor((2560.0, 1440.0), uhd, 1.0), 1.5);
+        assert_eq!(upscale_factor((0.0, 0.0), uhd, 1.0), 0.0);
     }
 }

@@ -3,7 +3,7 @@
 pub enum Icon {
     Pin, Minimize, Maximize, Restore, Close, Volume, VolumeLow, VolumeOff, Previous, Next, Back, Forward, Play, Pause,
     Subtitles, Audio, Settings, Pip, Fullscreen, ExitFullscreen, More, Check, ChevronRight, ChevronLeft, Minus, Plus,
-    Trash, Mark,
+    Trash, Scissors, Mark,
 }
 impl Icon {
     pub fn filled(self) -> bool {
@@ -37,6 +37,7 @@ impl Icon {
             Icon::ChevronLeft => "M15 18l-6-6 6-6",
             Icon::Plus => "M5 12h14M12 5v14",
             Icon::Trash => "M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2",
+            Icon::Scissors => "M6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM8.12 8.12L12 12M20 4L8.12 15.88M14.8 14.8L20 20",
             // Símbolo de assets/KPlayer.svg, normalizado por scripts/make-icon.py.
             Icon::Mark => "M0.986 20.463L0.986 4.410C0.986 0.945 4.626 -1.116 7.652 0.638L20.810 8.182C23.749 9.892 23.749 13.884 20.810 15.594L7.345 23.401C4.977 24.761 2.126 23.708 1.249 21.252L4.494 19.366C4.758 20.097 5.225 20.258 5.898 19.849L18.968 12.305C19.553 11.954 19.553 11.618 18.968 11.296L5.942 3.840C5.196 3.401 4.494 3.840 4.494 4.761L4.494 18.445Z",
         }

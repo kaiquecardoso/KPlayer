@@ -3,6 +3,7 @@ use crate::gfx::{Display, Gpu, Painter, Rect};
 use crate::menu::{Act, Page, Param, Row};
 use crate::player::{Engine, Media, Seeker};
 use crate::thumbs::Thumbs;
+use crate::trim::{Export, Trim};
 use kplayer_core::files;
 use kplayer_core::playlist::Playlist;
 use kplayer_core::settings::{History, Settings};
@@ -20,27 +21,30 @@ pub const T_HIDE: usize = 1;
 pub const T_TIP: usize = 2;
 pub const T_TOAST: usize = 3;
 pub const T_STATS: usize = 4;
+const T_UPSCALE: usize = 5;
+const T_SUBMENU: usize = 6;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
     Open, OpenFolder, AddFiles, AddSub, PlayPause, Stop, Restart, Seek(f64), Frame(bool), Next, Previous, Volume(f64), Mute,
     Fullscreen, Escape, SubToggle, SubCycle, AudioCycle, SubDelay(f64), SubDelayReset, AudioDelay(f64), Faster(bool), SpeedReset,
-    AbLoop, Screenshot, Pin, Pip, Playlist, HideUi, Stats, Chapter(bool), Minimize, Maximize, Close,
+    AbLoop, Screenshot, Pin, Pip, Playlist, HideUi, Stats, Chapter(bool), Minimize, Maximize, Close, Trim,
 }
 /// Operações de janela, executadas depois que o estado é liberado: várias enviam mensagens
 /// síncronas de volta para a janela.
 #[derive(Clone, Debug)]
 pub enum Effect {
-    Minimize, Maximize, Close, Drag, Fullscreen(bool), Pip(bool), Topmost(bool), Title(String), Fit(f64, f64), Dialog(Cmd), Capture(bool), SystemMenu,
+    Minimize, Maximize, Close, Drag, Fullscreen(bool), Pip(bool), Topmost(bool), Title(String), Fit(f64, f64), Dialog(Cmd), SaveCopy(PathBuf), Capture(bool), SystemMenu,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Hit {
     Title, Pin, Min, Max, Close, Bar, Play, Previous, Next, Back, Forward, Mute, Volume, Timeline, Subs, Audio, Settings, Pip, Full, More,
-    MenuPanel, MenuRow(usize), MenuMinus(usize), MenuPlus(usize), MenuValue(usize), OpenButton, RecentButton,
+    MenuPanel(usize), MenuRow(usize), MenuMinus(usize), MenuPlus(usize), MenuValue(usize), OpenButton, RecentButton,
     ListPanel, ListRow(usize), ListRemove(usize), ListAdd, ListClear, ListClose, PipRestore,
+    Trim, TrimStart, TrimEnd, TrimCancel, TrimSave, ExportCancel,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Drag { None, Pending(f32, f32), Timeline, Volume, Item { from: usize, y: f32, moved: bool } }
+pub enum Drag { None, Pending(f32, f32), Timeline, Trim(bool), Volume, Item { from: usize, y: f32, moved: bool } }
 
 /// Interpolação com desaceleração cúbica.
 #[derive(Clone, Copy)]
@@ -61,7 +65,21 @@ impl Anim {
 
 pub struct Dirs { pub data: PathBuf, pub pictures: PathBuf }
 pub struct ViewState { pub zoom: i32, pub rotation: i32, pub aspect: usize, pub mirror: bool }
-pub struct Menu { pub page: Page, pub rows: Vec<Row>, pub anchor: (f32, f32), pub from_bar: bool, pub scroll: f32, pub select: Option<usize>, pub open: Anim }
+/// Um nível de menu. `from` é a linha do nível anterior que o abriu; `rect`, onde foi desenhado.
+pub struct Menu { pub page: Page, pub rows: Vec<Row>, pub anchor: (f32, f32), pub from_bar: bool, pub scroll: f32, pub select: Option<usize>, pub open: Anim, pub from: usize, pub rect: Rect }
+impl Menu {
+    /// Distância do topo do conteúdo até a linha.
+    pub fn row_top(&self, i: usize) -> f32 { self.rows.iter().take(i).map(Row::height).sum() }
+    /// Rola até a linha escolhida pelo teclado ficar visível.
+    fn reveal(&mut self, i: usize) {
+        let (top, view) = (self.row_top(i), self.rect.h - 12.0);
+        if view > 0.0 { self.scroll = self.scroll.clamp((top + self.rows[i].height() - view).max(0.0), top.max(0.0)); }
+    }
+}
+pub const MENU_W: f32 = 288.0;
+/// Nas áreas clicáveis, nível e linha do menu viajam juntos em um número.
+pub fn menu_key_of(level: usize, row: usize) -> usize { level << 16 | row }
+pub fn menu_slot(k: usize) -> (usize, usize) { (k >> 16, k & 0xffff) }
 
 pub struct App {
     pub hwnd: HWND,
@@ -69,6 +87,8 @@ pub struct App {
     pub display: Display,
     pub gpu: Arc<Gpu>,
     pub painter: Option<Painter>,
+    /// Fator da ampliação por IA em uso; zero, desligada.
+    pub upscale: std::cell::Cell<f64>,
     pub engine: Option<Engine>,
     pub media: Option<Media>,
     pub seeker: Seeker,
@@ -78,6 +98,8 @@ pub struct App {
     pub dirs: Dirs,
     pub dll: PathBuf,
     pub thumbs: Option<Thumbs>,
+    pub trim: Option<Trim>,
+    pub export: Option<Export>,
     pub devices: Vec<(String, String)>,
     pub errors: usize,
     pub ab: (Option<f64>, Option<f64>),
@@ -100,7 +122,10 @@ pub struct App {
     pub tip: Option<Hit>,
     pub toast_text: String,
     pub toast_anim: Anim,
-    pub menu: Option<Menu>,
+    /// Menus abertos, do principal ao mais interno.
+    pub menu: Vec<Menu>,
+    /// Última linha apontada pelo mouse; vale mesmo que ele saia da janela.
+    pub menu_hover: usize,
     pub edit: Option<(Param, String)>,
     pub list_open: Anim,
     pub list_scroll: f32,
@@ -121,14 +146,21 @@ impl App {
             let _ = writeln!(&f, "{s}");
         }
     }
+    pub fn log_memory(&self, stage: &str) {
+        if self.log_file.is_some() { self.log(&format!("memória {:>4} MB  {stage}", crate::window::private_memory() >> 20)); }
+    }
     fn timer(&self, id: usize, ms: u32) { unsafe { SetTimer(Some(self.hwnd), id, ms, None); } }
     fn stop_timer(&self, id: usize) { unsafe { let _ = KillTimer(Some(self.hwnd), id); } }
 
-    pub fn toast(&mut self, s: &str) {
+    /// Trocar o fator refaz o filtro: espera o tamanho da janela assentar.
+    pub fn schedule_upscale(&self) { if self.settings.rtx_upscale { self.timer(T_UPSCALE, 250) } }
+
+    pub fn toast(&mut self, s: &str) { self.toast_for(s, 1400) }
+    pub fn toast_for(&mut self, s: &str, hold: u32) {
         self.toast_text = s.into();
         let ms = self.ms(180);
         self.toast_anim.go(1.0, ms);
-        self.timer(T_TOAST, 1400);
+        self.timer(T_TOAST, hold);
         self.dirty = true;
     }
     pub fn keep_awake(&self) {
@@ -157,15 +189,17 @@ impl App {
     }
     fn may_hide(&self) -> bool {
         let Some(m) = &self.media else { return false };
-        let interacting = self.menu.is_some() || self.drag != Drag::None || self.list_open.target() > 0.0
+        let interacting = !self.menu.is_empty() || self.trim.is_some() || self.drag != Drag::None || self.list_open.target() > 0.0
             || matches!(self.hot, Some(h) if h != Hit::Title);
-        (m.playing() || self.settings.hide_when_paused) && m.size.0 > 0.0 && !interacting
+        (m.playing() || self.settings.hide_when_paused) && m.has_image() && !interacting
     }
     pub fn on_timer(&mut self, id: usize) {
         match id {
             T_HIDE => if self.may_hide() { self.stop_timer(T_HIDE); self.hide_controls(); } else if self.media.as_ref().is_none_or(|m| !m.playing()) && !self.settings.hide_when_paused { self.stop_timer(T_HIDE); }
-            T_TIP => { self.stop_timer(T_TIP); if self.drag == Drag::None && self.menu.is_none() { self.tip = self.hot; self.dirty = true; } }
+            T_TIP => { self.stop_timer(T_TIP); if self.drag == Drag::None && self.menu.is_empty() { self.tip = self.hot; self.dirty = true; } }
             T_TOAST => { self.stop_timer(T_TOAST); let ms = self.ms(180); self.toast_anim.go(0.0, ms); self.dirty = true; }
+            T_SUBMENU => { self.stop_timer(T_SUBMENU); self.hover_menu(); }
+            T_UPSCALE => { self.stop_timer(T_UPSCALE); self.apply_upscale(); }
             T_STATS => { self.stats = Some(self.stats_lines()); self.dirty = true; }
             _ => {}
         }
@@ -215,7 +249,7 @@ impl App {
             }
             Cmd::Fullscreen => if self.media.is_some() || self.fullscreen { self.effects.push(Effect::Fullscreen(!self.fullscreen)) },
             Cmd::Escape => {
-                if self.edit.take().is_some() {} else if self.menu.is_some() { self.close_menu() } else if self.list_open.target() > 0.0 { self.toggle_list() }
+                if self.edit.take().is_some() {} else if self.menu.len() > 1 { self.menu.pop(); self.dirty = true } else if !self.menu.is_empty() { self.close_menu() } else if self.list_open.target() > 0.0 { self.toggle_list() }
                 else if self.pip { self.effects.push(Effect::Pip(false)) } else if self.fullscreen { self.effects.push(Effect::Fullscreen(false)) }
             }
             Cmd::SubToggle => self.toggle_sub(),
@@ -259,6 +293,7 @@ impl App {
             },
             Cmd::Minimize => self.effects.push(Effect::Minimize),
             Cmd::Maximize => self.effects.push(if self.fullscreen { Effect::Fullscreen(false) } else { Effect::Maximize }),
+            Cmd::Trim => self.trim_toggle(),
             Cmd::Close => self.effects.push(Effect::Close),
         }
     }
@@ -270,17 +305,32 @@ impl App {
     }
 
     // ---- menus ---------------------------------------------------------------------------
+    /// Lado a lado só quando cabem dois menus; em janelas estreitas o submenu toma o lugar do principal.
+    pub fn cascade(&self) -> bool { self.width() >= 2.0 * MENU_W + 24.0 }
     pub fn open_menu(&mut self, page: Page, anchor: (f32, f32), from_bar: bool) {
-        if page == Page::Devices {
+        let mut open = Anim::at(if self.menu.is_empty() { 0.0 } else { 1.0 });
+        open.go(1.0, self.ms(140));
+        self.menu.clear();
+        self.push_menu(Menu { page, rows: vec![], anchor, from_bar, scroll: 0.0, select: None, open, from: 0, rect: Rect::default() });
+    }
+    fn open_submenu(&mut self, level: usize, row: usize, page: Page) {
+        if self.menu.get(level + 1).is_some_and(|m| m.page == page && m.from == row) { return; }
+        self.menu.truncate(level + 1);
+        let Some(parent) = self.menu.last() else { return };
+        let (anchor, from_bar) = (parent.anchor, parent.from_bar);
+        let mut open = Anim::at(if self.cascade() { 0.0 } else { 1.0 });
+        open.go(1.0, self.ms(110));
+        self.push_menu(Menu { page, rows: vec![], anchor, from_bar, scroll: 0.0, select: None, open, from: row, rect: Rect::default() });
+    }
+    fn push_menu(&mut self, m: Menu) {
+        if m.page == Page::Devices {
             self.devices = self.engine.as_ref().and_then(|e| e.mpv.get("audio-device-list").ok()).map(|n| n.array().iter().filter_map(|d| {
                 let id = d.get("name").str()?.to_string();
                 (id == "auto" || id.starts_with("wasapi/")).then(|| (id.clone(), if id == "auto" { "Padrão do sistema".into() } else { d.get("description").str().unwrap_or(&id).to_string() }))
             }).collect()).unwrap_or_else(|| vec![("auto".into(), "Padrão do sistema".into())]);
         }
-        let rows = self.menu_rows(page);
-        let mut open = Anim::at(if self.menu.is_some() { 1.0 } else { 0.0 });
-        open.go(1.0, self.ms(140));
-        self.menu = Some(Menu { page, rows, anchor, from_bar, scroll: 0.0, select: None, open });
+        self.menu.push(m);
+        self.refresh_menu();
         self.edit = None;
         self.tip = None;
         self.show_controls();
@@ -288,18 +338,33 @@ impl App {
     }
     pub fn close_menu(&mut self) {
         self.edit = None;
-        if self.menu.take().is_some() { self.dirty = true; self.show_controls(); }
+        self.stop_timer(T_SUBMENU);
+        if !self.menu.is_empty() { self.menu.clear(); self.dirty = true; self.show_controls(); }
     }
     /// Reconstrói as linhas abertas, mantendo rolagem e seleção.
     pub fn refresh_menu(&mut self) {
-        if let Some(p) = self.menu.as_ref().map(|m| m.page) {
-            let rows = self.menu_rows(p);
-            self.menu.as_mut().unwrap().rows = rows;
+        let cascade = self.cascade();
+        for level in 0..self.menu.len() {
+            let mut rows = self.menu_rows(self.menu[level].page);
+            // "Voltar" só faz falta quando o submenu cobre o principal; ao lado dele, o título também sobra.
+            if matches!(rows.first(), Some(Row::Back(..))) && (level == 0 || cascade) || matches!(rows.first(), Some(Row::Header(_))) && level > 0 && cascade { rows.remove(0); }
+            if level > 0 && !cascade && !matches!(rows.first(), Some(Row::Back(..))) { rows.insert(0, Row::Back("Voltar".into())); }
+            self.menu[level].rows = rows;
+        }
+    }
+    /// Com o ponteiro parado em uma linha: abre o submenu dela ou fecha os que ficaram abertos.
+    fn hover_menu(&mut self) {
+        if self.edit.is_some() || !self.cascade() { return; }
+        let (level, i) = menu_slot(self.menu_hover);
+        match self.menu.get(level).and_then(|m| m.rows.get(i)) {
+            Some(Row::Item { act: Act::Page(p), .. }) => { let p = *p; self.open_submenu(level, i, p) }
+            Some(_) if self.menu.len() > level + 1 => { self.menu.truncate(level + 1); self.dirty = true }
+            _ => {}
         }
     }
     fn act(&mut self, a: Act) {
         match a {
-            Act::Page(p) => { let m = self.menu.as_ref().unwrap(); let (an, fb) = (m.anchor, m.from_bar); self.open_menu(p, an, fb); }
+            Act::Page(_) => {}
             Act::Cmd(c) => { self.close_menu_unless(matches!(c, Cmd::SubDelayReset | Cmd::AbLoop | Cmd::Frame(_))); self.run(c); }
             Act::Sub(id) => self.select_sub(id, true),
             Act::Audio(id) => self.select_audio(id),
@@ -314,32 +379,45 @@ impl App {
         self.dirty = true;
     }
     fn close_menu_unless(&mut self, keep: bool) { if !keep { self.close_menu() } }
-    fn menu_row(&mut self, i: usize) {
+    fn menu_row(&mut self, k: usize) {
         self.edit = None;
-        match self.menu.as_ref().and_then(|m| m.rows.get(i)).cloned() {
+        let (level, i) = menu_slot(k);
+        match self.menu.get(level).and_then(|m| m.rows.get(i)).cloned() {
+            Some(Row::Item { act: Act::Page(p), .. }) => self.open_submenu(level, i, p),
             Some(Row::Item { act, .. }) => self.act(act),
-            Some(Row::Back(_, p)) => self.act(Act::Page(p)),
+            Some(Row::Back(..)) => { self.menu.truncate(level); self.dirty = true }
             _ => {}
         }
     }
-    fn menu_step(&mut self, i: usize, dir: i32) {
+    fn menu_step(&mut self, k: usize, dir: i32) {
         self.edit = None;
-        if let Some(Row::Step { param, .. }) = self.menu.as_ref().and_then(|m| m.rows.get(i)).cloned() { self.param_step(param, dir) }
+        let (level, i) = menu_slot(k);
+        if let Some(Row::Step { param, .. }) = self.menu.get(level).and_then(|m| m.rows.get(i)).cloned() { self.param_step(param, dir) }
     }
+    /// O teclado age no menu mais interno.
     fn menu_key(&mut self, vk: VIRTUAL_KEY) -> bool {
-        let Some(m) = &mut self.menu else { return false };
+        let level = self.menu.len().wrapping_sub(1);
+        let Some(m) = self.menu.last_mut() else { return false };
         let usable = |r: &Row| matches!(r, Row::Item { .. } | Row::Step { .. } | Row::Back(..));
         let n = m.rows.len();
         self.dirty = true;
+        let on_step = m.select.and_then(|i| m.rows.get(i)).is_some_and(|r| matches!(r, Row::Step { .. }));
+        let on_page = m.select.and_then(|i| m.rows.get(i)).is_some_and(|r| matches!(r, Row::Item { act: Act::Page(_), .. }));
+        let select = m.select;
         match vk {
             VK_DOWN | VK_UP => {
                 let d = if vk == VK_DOWN { 1 } else { n - 1 };
                 let mut i = m.select.unwrap_or(if vk == VK_DOWN { n - 1 } else { 0 });
                 for _ in 0..n { i = (i + d) % n; if usable(&m.rows[i]) { break; } }
                 m.select = Some(i);
+                m.reveal(i);
             }
-            VK_RETURN | VK_SPACE => if let Some(i) = m.select { self.menu_row(i) },
-            VK_LEFT | VK_RIGHT => if let Some(i) = m.select { self.menu_step(i, if vk == VK_RIGHT { 1 } else { -1 }) },
+            VK_LEFT | VK_RIGHT if on_step => self.menu_step(menu_key_of(level, select.unwrap()), if vk == VK_RIGHT { 1 } else { -1 }),
+            VK_LEFT => if level > 0 { self.menu.pop(); },
+            VK_RETURN | VK_SPACE | VK_RIGHT => if let Some(i) = select.filter(|_| vk != VK_RIGHT || on_page) {
+                self.menu_row(menu_key_of(level, i));
+                if on_page { if let Some(m) = self.menu.last_mut() { m.select = m.rows.iter().position(usable); } }
+            },
             _ => return false,
         }
         true
@@ -360,6 +438,19 @@ impl App {
             return true;
         }
         if !ctrl && !alt && self.menu_key(vk) { return true; }
+        if !ctrl && !alt && self.trim.is_some() && self.menu.is_empty() {
+            let step = if shift { 1.0 } else { 0.1 };
+            match vk {
+                VK_LEFT => self.trim_nudge(-step),
+                VK_RIGHT => self.trim_nudge(step),
+                VK_I => self.trim_mark(false),
+                VK_O => self.trim_mark(true),
+                VK_RETURN => self.trim_save(),
+                VK_ESCAPE => self.trim_cancel(),
+                _ => return shortcut(ctrl, alt, shift, vk).is_some_and(|c| { self.run(c); true }),
+            }
+            return true;
+        }
         let Some(c) = shortcut(ctrl, alt, shift, vk) else { return false };
         self.run(c);
         true
@@ -401,14 +492,25 @@ impl App {
         if moved { self.show_controls(); }
         match self.drag {
             Drag::Pending(a, b) => if (x - a).abs() + (y - b).abs() > 5.0 { self.drag = Drag::None; self.effects.extend([Effect::Capture(false), Effect::Drag]); },
-            Drag::Timeline => if let Some(t) = self.timeline_time(x) { self.seek_to(t, false) },
+            Drag::Timeline => if let Some(t) = self.timeline_time(x) { self.scrub_to(t) },
+            Drag::Trim(end) => if let Some(t) = self.timeline_time(x) { self.trim_set(end, t) },
             Drag::Volume => self.volume_at(x),
             Drag::Item { from, y: y0, moved } => { self.drag = Drag::Item { from, y: y0, moved: moved || (y - y0).abs() > 5.0 }; self.dirty = true; }
             Drag::None => {
                 let h = self.hit(x, y);
+                let changed = self.hot != h;
                 self.set_hot(h);
                 if h == Some(Hit::Timeline) { self.dirty = true; }
-                if let (Some(Hit::MenuRow(i)), Some(m)) = (h, &mut self.menu) { m.select = Some(i); }
+                if let Some(Hit::MenuRow(k) | Hit::MenuMinus(k) | Hit::MenuPlus(k) | Hit::MenuValue(k)) = h {
+                    let (level, i) = menu_slot(k);
+                    // O caminho até o submenu sob o ponteiro continua destacado.
+                    for l in 1..=level.min(self.menu.len().saturating_sub(1)) { self.menu[l - 1].select = Some(self.menu[l].from); }
+                    if let Some(m) = self.menu.get_mut(level).filter(|m| m.select != Some(i) || changed) {
+                        m.select = Some(i);
+                        self.menu_hover = k;
+                        self.timer(T_SUBMENU, 160);
+                    }
+                }
             }
         }
     }
@@ -433,7 +535,7 @@ impl App {
         self.tip = None;
         self.pressed = h;
         self.dirty = true;
-        if self.menu.is_some() && !matches!(h, Some(Hit::MenuPanel | Hit::MenuRow(_) | Hit::MenuMinus(_) | Hit::MenuPlus(_) | Hit::MenuValue(_))) {
+        if !self.menu.is_empty() && !matches!(h, Some(Hit::MenuPanel(_) | Hit::MenuRow(_) | Hit::MenuMinus(_) | Hit::MenuPlus(_) | Hit::MenuValue(_))) {
             self.close_menu();
             // O clique fora apenas fecha o menu, salvo quando já aciona outro controle.
             if h.is_none() || matches!(h, Some(Hit::Subs | Hit::Audio | Hit::Settings | Hit::More)) { self.pressed = None; return; }
@@ -441,7 +543,9 @@ impl App {
         self.effects.push(Effect::Capture(true));
         match h {
             None | Some(Hit::Title) => self.drag = Drag::Pending(x, y),
-            Some(Hit::Timeline) => { self.drag = Drag::Timeline; if let Some(t) = self.timeline_time(x) { self.seek_to(t, false) } }
+            Some(Hit::Timeline) => { self.drag = Drag::Timeline; self.scrub_start(); if let Some(t) = self.timeline_time(x) { self.scrub_to(t) } }
+            Some(Hit::TrimStart) => self.drag = Drag::Trim(false),
+            Some(Hit::TrimEnd) => self.drag = Drag::Trim(true),
             Some(Hit::Volume) => { self.drag = Drag::Volume; self.volume_at(x) }
             Some(Hit::ListRow(i)) => self.drag = Drag::Item { from: i, y, moved: false },
             _ => {}
@@ -452,7 +556,8 @@ impl App {
         let (drag, pressed) = (std::mem::replace(&mut self.drag, Drag::None), self.pressed.take());
         self.dirty = true;
         match drag {
-            Drag::Timeline => { if let Some(t) = self.timeline_time(x) { self.seek_to(t, true) } return; }
+            Drag::Timeline => { let t = self.timeline_time(x); return self.scrub_end(t); }
+            Drag::Trim(end) => { if let Some(t) = &mut self.trim { t.end = end; } return; }
             Drag::Volume => return self.save_settings(),
             Drag::Item { from, moved: true, .. } => { let to = self.list_index_at(y); return self.list.move_item(from, to); }
             _ => {}
@@ -477,12 +582,16 @@ impl App {
             Hit::Audio => self.open_menu(Page::Audio, anchor, true),
             Hit::Settings => self.open_menu(Page::Settings, anchor, true),
             Hit::More => self.open_menu(Page::More, anchor, true),
+            Hit::Trim => self.run(Cmd::Trim),
+            Hit::TrimCancel => self.trim_cancel(),
+            Hit::TrimSave => self.trim_save(),
+            Hit::ExportCancel => self.export_cancel(),
             Hit::OpenButton => self.run(Cmd::Open),
             Hit::RecentButton => self.open_menu(Page::Recent, (anchor.0 - 140.0, anchor.1 + 32.0), false),
             Hit::MenuRow(i) => self.menu_row(i),
             Hit::MenuMinus(i) => self.menu_step(i, -1),
             Hit::MenuPlus(i) => self.menu_step(i, 1),
-            Hit::MenuValue(i) => if let Some(Row::Step { param, .. }) = self.menu.as_ref().and_then(|m| m.rows.get(i)) {
+            Hit::MenuValue(k) => if let Some(Row::Step { param, .. }) = self.menu.get(menu_slot(k).0).and_then(|m| m.rows.get(menu_slot(k).1)) {
                 if App::param_editable(*param) { self.edit = Some((*param, String::new())) }
             },
             Hit::ListRow(i) => { self.list.current = Some(i); self.load_current(None); }
@@ -490,7 +599,7 @@ impl App {
             Hit::ListAdd => self.run(Cmd::AddFiles),
             Hit::ListClear => { self.list.set(vec![], 0); if self.media.is_some() { self.stop() } }
             Hit::ListClose => self.toggle_list(),
-            Hit::Title | Hit::Bar | Hit::Timeline | Hit::Volume | Hit::MenuPanel | Hit::ListPanel => {}
+            Hit::Title | Hit::Bar | Hit::Timeline | Hit::Volume | Hit::MenuPanel(_) | Hit::ListPanel | Hit::TrimStart | Hit::TrimEnd => {}
         }
     }
     pub fn double_click(&mut self, x: f32, y: f32) {
@@ -511,7 +620,7 @@ impl App {
     pub fn wheel(&mut self, x: f32, y: f32, notches: f32) {
         self.dirty = true;
         match self.hit(x, y) {
-            Some(Hit::MenuPanel | Hit::MenuRow(_) | Hit::MenuMinus(_) | Hit::MenuPlus(_) | Hit::MenuValue(_)) => if let Some(m) = &mut self.menu { m.scroll = (m.scroll - notches * 64.0).max(0.0) },
+            Some(Hit::MenuPanel(k) | Hit::MenuRow(k) | Hit::MenuMinus(k) | Hit::MenuPlus(k) | Hit::MenuValue(k)) => if let Some(m) = self.menu.get_mut(menu_slot(k).0) { m.scroll = (m.scroll - notches * 64.0).max(0.0) },
             Some(Hit::ListPanel | Hit::ListRow(_) | Hit::ListRemove(_)) => self.list_scroll = (self.list_scroll - notches * 108.0).max(0.0),
             _ if self.media.is_some() => self.run(Cmd::Volume(5.0 * notches as f64)),
             _ => {}
@@ -519,9 +628,13 @@ impl App {
     }
     /// Miniatura sob o cursor, quando o recurso está ligado.
     pub fn thumbnail(&mut self, t: f64) -> Option<(u64, Arc<crate::gfx::Pixels>)> {
-        let m = self.media.as_ref().filter(|m| self.settings.thumbnails && m.size.0 > 0.0 && files::has_ext(&m.path, files::VIDEO))?;
-        let step = (m.duration / 150.0).max(2.0);
-        let key = crate::thumbs::Key { path: m.path.clone(), second: ((t / step).floor() * step) as i64 };
+        if !self.settings.thumbnails { return None; }
+        let step = (self.media.as_ref()?.duration / 150.0).max(2.0);
+        self.frame_at(((t / step).floor() * step) as i64)
+    }
+    pub fn frame_at(&mut self, second: i64) -> Option<(u64, Arc<crate::gfx::Pixels>)> {
+        let m = self.media.as_ref().filter(|m| m.size.0 > 0.0 && files::has_ext(&m.path, files::VIDEO))?;
+        let key = crate::thumbs::Key { path: m.path.clone(), second };
         let aspect = m.size.0 / m.size.1;
         let hwnd = self.hwnd.0 as usize;
         let dll = &self.dll;
@@ -529,11 +642,21 @@ impl App {
     }
     pub fn animating(&self) -> bool {
         !self.controls.done() || !self.toast_anim.done() || !self.list_open.done() || !self.drop_hover.done()
-            || self.menu.as_ref().is_some_and(|m| !m.open.done()) || self.glow.values().any(|a| !a.done())
+            || self.menu.iter().any(|m| !m.open.done()) || self.glow.values().any(|a| !a.done())
     }
     pub fn shutdown(&mut self) {
+        if let Some(e) = self.engine.as_ref().filter(|_| self.log_file.is_some()) {
+            let n = |k| e.mpv.get(k).ok().and_then(|v| v.i64()).unwrap_or(0);
+            self.log(&format!("quadros descartados: {} saída, {} decodificação; {}", n("frame-drop-count"), n("decoder-frame-drop-count"), e.mpv.get("hwdec-current").ok().and_then(|v| v.str().map(str::to_string)).unwrap_or_default()));
+        }
+        self.export = None;
         self.save_position();
         self.save_settings();
+        // Daqui em diante só há recursos a liberar. Se um driver travar, o processo não pode ficar para trás.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            unsafe { let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0); }
+        });
         self.media = None;
         self.thumbs = None;
         // A thread de vídeo (e o contexto de renderização) termina antes do núcleo do mpv.
@@ -581,6 +704,7 @@ fn shortcut(ctrl: bool, alt: bool, shift: bool, vk: VIRTUAL_KEY) -> Option<Cmd> 
         (.., VK_I) => Cmd::Pip,
         (.., VK_R) => Cmd::AbLoop,
         (.., VK_S) => Cmd::Screenshot,
+        (.., VK_T) => Cmd::Trim,
         (.., VK_TAB) => Cmd::HideUi,
         _ => return None,
     })

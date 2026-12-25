@@ -276,6 +276,13 @@ unsafe impl Send for RenderContext {}
 #[derive(Debug, Clone, Copy)]
 pub struct FrameInfo { pub present: bool, pub redraw: bool, pub target_time: i64 }
 
+/// O header promete microssegundos, mas o backend D3D11 entrega nanossegundos (visto no build
+/// af4a2cd749). O quadro é sempre para daqui a poucos milissegundos: vale a unidade mais próxima de agora.
+fn target_us(target: i64, now_us: i64) -> i64 {
+    let as_ns = target / 1000;
+    if (as_ns - now_us).abs() < (target - now_us).abs() { as_ns } else { target }
+}
+
 impl RenderContext {
     /// # Safety
     /// Mesmas exigências de [`Mpv::set_wakeup`].
@@ -289,7 +296,8 @@ impl RenderContext {
     pub fn next_frame(&mut self) -> FrameInfo {
         let mut i = mpv_render_frame_info::default();
         unsafe { (self.core.api.mpv_render_context_get_info)(self.ctx, param(RP_NEXT_FRAME_INFO, (&raw mut i).cast())) };
-        FrameInfo { present: i.flags & 1 != 0, redraw: i.flags & 2 != 0, target_time: i.target_time }
+        let now = unsafe { (self.core.api.mpv_get_time_us)(self.core.handle) };
+        FrameInfo { present: i.flags & 1 != 0, redraw: i.flags & 2 != 0, target_time: target_us(i.target_time, now) }
     }
     /// Desenha sem bloquear; quem chama espera por `target_time` antes de apresentar.
     /// # Safety
@@ -342,5 +350,17 @@ impl Drop for RenderContext {
             (self.core.api.mpv_render_context_set_update_callback)(self.ctx, None, std::ptr::null_mut());
             (self.core.api.mpv_render_context_free)(self.ctx)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_us;
+    #[test]
+    fn target_accepts_both_units() {
+        let now = 5_000_000;
+        assert_eq!(target_us(5_040_000, now), 5_040_000);
+        assert_eq!(target_us(5_040_000_000, now), 5_040_000);
+        assert_eq!(target_us(0, now), 0);
     }
 }
