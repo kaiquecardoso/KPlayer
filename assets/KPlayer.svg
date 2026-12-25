@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1280 1280" role="img" aria-labelledby="title">
+  <title id="title">KPlayer</title>
+  <rect x="80" y="80" width="1120" height="1120" rx="224" fill="#0c0c0c"/>
+  <path fill="#fff" d="M390 826V460C390 381 473 334 542 374L842 546C909 585 909 676 842 715L535 893C481 924 416 900 396 844L470 801Q479 826 502 812L800 640Q820 628 800 617L503 447C486 437 470 447 470 468V780Z"/>
+</svg>

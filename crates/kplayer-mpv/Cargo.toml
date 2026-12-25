@@ -1,0 +1,9 @@
+[package]
+name = "kplayer-mpv"
+description = "Encapsulamento seguro do libmpv, carregado em tempo de execução"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
