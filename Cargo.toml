@@ -6,6 +6,7 @@ members = ["crates/kplayer-mpv", "crates/kplayer-core", "crates/kplayer-app", "c
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT"
 
 [workspace.dependencies]
 kplayer-mpv = { path = "crates/kplayer-mpv" }

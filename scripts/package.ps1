@@ -14,6 +14,7 @@ try {
   $out = 'dist\KPlayer'; New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
   Copy-Item target\release\KPlayer.exe, $dll $out -Force
   Copy-Item licenses\* "$out\licenses" -Force
+  Copy-Item LICENSE "$out\licenses\KPlayer-MIT.txt" -Force
   $zip = "dist\KPlayer-$v-x64.zip"; Compress-Archive -Path $out -DestinationPath $zip -Force
   $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" | Where-Object { Test-Path $_ } | Select-Object -First 1
   $made = @($zip)

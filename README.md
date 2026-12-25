@@ -178,6 +178,8 @@ Requer Rust estável (MSVC) e o Windows SDK. O libmpv não fica no repositório:
 
 ## Licenças
 
+O código do KPlayer é distribuído sob a [licença MIT](LICENSE).
+
 O libmpv e o FFmpeg são distribuídos sob a LGPL 2.1 como DLL separada e substituível. Os ícones são do Lucide (ISC). Os textos estão em `licenses/`.
 
 As capturas de tela usam um vídeo do [Mixkit](https://mixkit.co/).

@@ -4,6 +4,7 @@ description = "Regras do KPlayer independentes de plataforma"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 serde.workspace = true
